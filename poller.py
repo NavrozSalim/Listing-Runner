@@ -124,10 +124,14 @@ class Server:
             allow_redirects=False, **kwargs,
         )
 
-    def poll_next_job(self, vendor: str) -> dict[str, Any] | None:
-        """A job dict, or None. Never raises, so a server outage never stops the runner."""
+    def poll_next_job(self, vendor: str, stores: list[str] | None = None) -> dict[str, Any] | None:
+        """A job dict, or None. Never raises, so a server outage never stops the runner.
+
+        ``stores`` are the stores this laptop can run; the server only hands out jobs for them.
+        """
         try:
-            resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'))
+            params = {'stores': ','.join(stores)} if stores is not None else None
+            resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'), params=params)
         except Exception as exc:
             log(f'{vendor} poll error: {exc}')
             return None
@@ -237,6 +241,42 @@ def _debug_port(bot_dir: Path) -> int:
         return 9222
 
 
+def store_problem(bot_dir: Path, store: str) -> str:
+    """Why this laptop cannot run ``store`` (empty text when it can). Read only, never written.
+
+    The bot logs in through a Chrome profile named in the bot's stores.json, so a store needs
+    its stores.json entry and that profile's folder on this laptop.
+    """
+    if not store:
+        return ''
+    try:
+        cfg = json.loads((bot_dir / 'stores.json').read_text(encoding='utf-8'))
+    except Exception as exc:
+        return f'stores.json could not be read in {bot_dir}: {exc}'
+    stores = {str(k).strip().upper(): v for k, v in (cfg.get('stores') or {}).items()}
+    entry = stores.get(store.strip().upper())
+    if not isinstance(entry, dict):
+        return f'Store {store} is not in this laptop\'s stores.json. Add it, log its Chrome profile in once, then send the job again.'
+    profile = str(entry.get('chrome_profile') or '').strip()
+    base = str(cfg.get('chrome_user_data_dir') or '').strip()
+    if profile and base and not (Path(base) / profile).is_dir():
+        return f'Store {store} uses Chrome profile "{profile}", which does not exist on this laptop. Create it and log in once, then send the job again.'
+    return ''
+
+
+def runnable_stores(bot_dir: Path) -> list[str] | None:
+    """Stores this laptop can run for a bot: in its stores.json with the Chrome profile present.
+
+    None when stores.json cannot be read (the server then sends every store and handle_job reports it).
+    """
+    try:
+        cfg = json.loads((bot_dir / 'stores.json').read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    return sorted(str(name).strip().upper() for name in (cfg.get('stores') or {})
+                  if not store_problem(bot_dir, str(name)))
+
+
 def stop_bot(proc: subprocess.Popen, port: int) -> None:
     """Stop this bot's Python run and the Chrome it drives. The runner itself stays up."""
     if proc.poll() is None:
@@ -314,6 +354,13 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
     script = bot_dir / script_rel
     if not script.is_file():
         server.complete(vendor, job_id, 'failed', f'Bot script not found on {cfg.get("RUNNER_NAME") or "laptop"}: {script}')
+        return
+
+    problem = store_problem(bot_dir, store)
+    if problem:
+        who = cfg.get('RUNNER_NAME') or 'laptop'
+        log(f'  cannot run store {store}: {problem}')
+        server.complete(vendor, job_id, 'failed', f'{who} cannot run {store}. {problem}')
         return
 
     excel = JOBS_DIR / job_id / _safe_name(job.get('file_name') or 'input.xlsx')
@@ -413,7 +460,7 @@ def main() -> int:
         # One job at a time: both bots share Chrome debug port and profiles.
         job = None
         for vendor in vendors:
-            job = server.poll_next_job(vendor)
+            job = server.poll_next_job(vendor, runnable_stores(bot_dirs[vendor]))
             if job:
                 job.setdefault('vendor', vendor)
                 break

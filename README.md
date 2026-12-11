@@ -13,6 +13,18 @@ The server is the master; each laptop runs this one runner.
 3. Copy `ingest.env.example` to `ingest.env` and set `INGEST_TOKEN`, `REVERB_BOT_DIR` and `ETSY_BOT_DIR`.
 4. `pip install requests`, then double click `start.bat`. Leave the window open.
 
+## Any laptop for any store
+Make the token without `--stores` and any laptop can take any store's job:
+`python manage.py create_ingest_token --label worker-1 --scopes reverb etsy`
+- The laptop needs each store's entry in its `stores.json`, the store's Chrome profile logged in once,
+  and its VPN connection.
+- Each poll tells the server which stores this laptop can run (in `stores.json` with the profile folder
+  present), so the server never gives it a store it cannot run. If a job still arrives for one, the runner
+  fails it with a message saying what to add.
+- The server runs one job per store at a time (Reverb and Etsy count together, they share the
+  store's profile and IP). A second job for that store waits; other stores' jobs go ahead.
+  A claim older than 12 hours stops holding its store.
+
 ## What it does
 - Polls `GET <INGEST_BASE_URL>reverb/next-job/` and `etsy/next-job/`.
 - Downloads the job's Excel to `jobs\<job id>\`.
