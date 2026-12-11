@@ -12,6 +12,14 @@ While a bot runs, GET .../jobs/<id>/ is checked every few seconds. When the job 
 cancelled or deleted on the server, only that bot's Python run and its Chrome window
 are stopped. The runner keeps going.
 
+When the server is briefly unavailable (a deploy or restart: HTTP 502/503/504, or no
+connection), the runner waits and tries again instead of failing:
+  - idle polls stay quiet; one line is logged only if the outage lasts a few minutes,
+    and another when the server is back,
+  - the Excel download, result upload and "complete" call retry for about 5 minutes,
+  - results that still cannot be sent are kept in jobs/<id>/ and sent once the server
+    is back, so a finished run is never lost.
+
 The bots, their stores.json, Chrome profiles and VPN settings are never changed here.
 
 Usage:
@@ -23,12 +31,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin
 
 import requests
@@ -37,11 +46,22 @@ HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / 'ingest.env'
 LOG_FILE = HERE / 'ingest.log'
 JOBS_DIR = HERE / 'jobs'
+PENDING_NAME = 'pending_report.json'
 
 DEFAULT_POLL_INTERVAL = 20      # seconds between next-job polls when idle
 DEFAULT_CANCEL_CHECK_EVERY = 5  # seconds between GET /jobs/<id>/ probes
 DEFAULT_TIMEOUT = 60
 VENDORS = ('reverb', 'etsy')
+
+# The server is restarting or overloaded: wait and try again.
+TRANSIENT_STATUSES = {502, 503, 504}
+# Waits between attempts; the last value repeats. 8 attempts ~ 5 minutes in total.
+RETRY_DELAYS = (5, 15, 30, 60)
+IMPORTANT_ATTEMPTS = 8
+# Idle polls log nothing until the server has been unreachable this long.
+OUTAGE_LOG_AFTER = 180
+
+XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 # job_type -> (script under the bot folder, output folder under the bot folder, done prefix, remaining prefix)
 JOB_TYPES: dict[str, tuple[str, str, str, str]] = {
@@ -105,12 +125,49 @@ def _endpoint(api_url: str, suffix: str) -> str:
     return api_url.rstrip('/') + '/' + suffix.lstrip('/')
 
 
+class ServerUnavailable(Exception):
+    """The server did not answer (no connection, timeout, or HTTP 502/503/504) after every attempt."""
+
+
+def _short_body(resp: requests.Response) -> str:
+    """One readable line from a response: the <title> of an HTML error page, else the start of the text."""
+    try:
+        text = (resp.text or '').strip()
+    except Exception:
+        return ''
+    title = re.search(r'<title>(.*?)</title>', text, re.I | re.S)
+    if title:
+        return ' '.join(title.group(1).split())
+    try:
+        detail = resp.json().get('detail')
+        if detail:
+            return str(detail)[:200]
+    except Exception:
+        pass
+    return ' '.join(text.split())[:200]
+
+
+def _retry_after(resp: requests.Response | None) -> float:
+    if resp is None:
+        return 0.0
+    try:
+        return min(120.0, max(1.0, float(resp.headers.get('Retry-After', ''))))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _delay(attempt: int) -> float:
+    return float(RETRY_DELAYS[min(attempt - 1, len(RETRY_DELAYS) - 1)])
+
+
 class Server:
     def __init__(self, base_url: str, token: str, *, timeout: int, verify: bool):
         self.base = _normalize_api_url(base_url).rstrip('/') + '/'
         self.token = token
         self.timeout = timeout
         self.verify = verify
+        self.outage_since: float | None = None
+        self.outage_logged = False
 
     def _headers(self) -> dict[str, str]:
         return {'Authorization': f'Bearer {self.token}'}
@@ -118,11 +175,65 @@ class Server:
     def vendor_url(self, vendor: str) -> str:
         return self.base + vendor + '/'
 
-    def _get(self, url: str, **kwargs):
-        return requests.get(
-            url, headers=self._headers(), timeout=self.timeout, verify=self.verify,
-            allow_redirects=False, **kwargs,
-        )
+    def _send(
+        self, method: str, url: str, *, what: str, attempts: int = 1, timeout: int | None = None,
+        files_factory: Callable[[], tuple[dict, list]] | None = None, **kwargs,
+    ) -> requests.Response:
+        """Send a request, retrying while the server is unavailable.
+
+        Returns any answer that is not 502/503/504 (the caller checks the status).
+        Raises ServerUnavailable when every attempt failed that way.
+        ``files_factory`` reopens upload files for each attempt.
+        """
+        last = ''
+        for attempt in range(1, attempts + 1):
+            resp = None
+            handles: list = []
+            try:
+                extra = {}
+                if files_factory is not None:
+                    files, handles = files_factory()
+                    extra['files'] = files or None
+                resp = requests.request(
+                    method, url, headers=self._headers(), timeout=timeout or self.timeout,
+                    verify=self.verify, allow_redirects=False, **kwargs, **extra,
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last = f'{type(exc).__name__}: {str(exc)[:150]}'
+            finally:
+                for fh in handles:
+                    fh.close()
+            if resp is not None and resp.status_code not in TRANSIENT_STATUSES:
+                return resp
+            if resp is not None:
+                last = f'HTTP {resp.status_code} {_short_body(resp)}'.strip()
+            if attempt == attempts:
+                break
+            wait = _retry_after(resp) or _delay(attempt)
+            log(f'  {what}: server unavailable ({last}). Try {attempt + 1}/{attempts} in {wait:.0f}s.')
+            time.sleep(wait)
+        raise ServerUnavailable(f'{what}: {last}')
+
+    def _get(self, url: str, *, what: str, attempts: int = 1, **kwargs) -> requests.Response:
+        return self._send('GET', url, what=what, attempts=attempts, **kwargs)
+
+    # -- outage bookkeeping for the quiet idle polls ---------------------------- #
+
+    def _outage(self, reason: str) -> None:
+        now = time.time()
+        if self.outage_since is None:
+            self.outage_since = now
+        if not self.outage_logged and now - self.outage_since >= OUTAGE_LOG_AFTER:
+            self.outage_logged = True
+            log(f'Server unavailable for {int(now - self.outage_since)}s ({reason}). Still trying every poll.')
+
+    def _reachable(self) -> None:
+        if self.outage_since is not None and self.outage_logged:
+            log(f'Server is back after {int(time.time() - self.outage_since)}s.')
+        self.outage_since = None
+        self.outage_logged = False
+
+    # -- endpoints --------------------------------------------------------------- #
 
     def poll_next_job(self, vendor: str, stores: list[str] | None = None) -> dict[str, Any] | None:
         """A job dict, or None. Never raises, so a server outage never stops the runner.
@@ -131,15 +242,19 @@ class Server:
         """
         try:
             params = {'stores': ','.join(stores)} if stores is not None else None
-            resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'), params=params)
+            resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'), what=f'{vendor} poll', params=params)
+        except ServerUnavailable as exc:
+            self._outage(str(exc))
+            return None
         except Exception as exc:
             log(f'{vendor} poll error: {exc}')
             return None
+        self._reachable()
         if resp.status_code in (301, 302, 303, 307, 308):
             log(f'{vendor} poll redirect -> {resp.headers.get("Location", "")!r}. Use https:// in INGEST_BASE_URL.')
             return None
         if resp.status_code != 200:
-            log(f'{vendor} poll failed: HTTP {resp.status_code} {resp.text[:200]}')
+            log(f'{vendor} poll failed: HTTP {resp.status_code} {_short_body(resp)}')
             return None
         try:
             data = resp.json()
@@ -149,9 +264,9 @@ class Server:
 
     def download(self, file_url: str, dest: Path) -> None:
         url = urljoin(self.base, file_url)
-        with self._get(url, stream=True) as resp:
+        with self._get(url, what='Excel download', attempts=IMPORTANT_ATTEMPTS, stream=True) as resp:
             if resp.status_code != 200:
-                raise RuntimeError(f'Excel download failed: HTTP {resp.status_code} {resp.text[:200]}')
+                raise RuntimeError(f'Excel download failed: HTTP {resp.status_code} {_short_body(resp)}')
             dest.parent.mkdir(parents=True, exist_ok=True)
             with dest.open('wb') as fh:
                 for chunk in resp.iter_content(chunk_size=65536):
@@ -160,7 +275,9 @@ class Server:
     def should_stop(self, vendor: str, job_id: str) -> bool:
         """True when the job was cancelled or deleted. Network errors keep the bot running."""
         try:
-            resp = self._get(_endpoint(self.vendor_url(vendor), f'jobs/{job_id}/'))
+            resp = self._get(_endpoint(self.vendor_url(vendor), f'jobs/{job_id}/'), what='status check')
+        except ServerUnavailable:
+            return False  # the server is restarting; keep the bot going and ask again next time
         except Exception as exc:
             log(f'  status check error: {exc}')
             return False
@@ -168,7 +285,7 @@ class Server:
             log('  job was deleted on the server.')
             return True
         if resp.status_code != 200:
-            log(f'  status check failed: HTTP {resp.status_code} {resp.text[:200]}')
+            log(f'  status check failed: HTTP {resp.status_code} {_short_body(resp)}')
             return False
         try:
             return bool(resp.json().get('cancelled'))
@@ -176,49 +293,128 @@ class Server:
             return False
 
     def upload_results(
-        self, vendor: str, job_id: str, done: Path | None, remaining: Path | None, exit_code: int | None, note: str,
+        self, vendor: str, job_id: str, done: Path | None, remaining: Path | None, exit_code: int | None,
+        note: str, *, attempts: int = IMPORTANT_ATTEMPTS,
     ) -> bool:
-        files = {}
-        handles = []
-        try:
+        """True when the server took the files (or rejected them for good). Raises ServerUnavailable."""
+        def files_factory() -> tuple[dict, list]:
+            files, handles = {}, []
             for field, path in (('done_file', done), ('remaining_file', remaining)):
                 if path is not None:
                     fh = path.open('rb')
                     handles.append(fh)
-                    files[field] = (path.name, fh, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            data = {'job_id': job_id, 'note': note}
-            if exit_code is not None:
-                data['exit_code'] = str(exit_code)
-            resp = requests.post(
-                self.vendor_url(vendor), data=data, files=files or None, headers=self._headers(),
-                timeout=max(self.timeout, 120), verify=self.verify, allow_redirects=False,
-            )
-        except Exception as exc:
-            log(f'  result upload error: {exc}')
-            return False
-        finally:
-            for fh in handles:
-                fh.close()
+                    files[field] = (path.name, fh, XLSX_TYPE)
+            return files, handles
+
+        data = {'job_id': job_id, 'note': note}
+        if exit_code is not None:
+            data['exit_code'] = str(exit_code)
+        resp = self._send(
+            'POST', self.vendor_url(vendor), what='result upload', attempts=attempts,
+            timeout=max(self.timeout, 120), data=data, files_factory=files_factory,
+        )
         if resp.status_code != 200:
-            log(f'  result upload failed: HTTP {resp.status_code} {resp.text[:200]}')
+            log(f'  result upload failed: HTTP {resp.status_code} {_short_body(resp)}')
             return False
-        log(f'  results uploaded: {resp.json().get("stats")}')
+        try:
+            stats = resp.json().get('stats')
+        except ValueError:
+            stats = None
+        log(f'  results uploaded: {stats}')
         return True
 
-    def complete(self, vendor: str, job_id: str, status: str, note: str) -> None:
-        try:
-            resp = requests.post(
-                _endpoint(self.vendor_url(vendor), f'jobs/{job_id}/complete/'),
-                json={'status': status, 'note': note[:2000]}, headers=self._headers(),
-                timeout=self.timeout, verify=self.verify, allow_redirects=False,
-            )
-        except Exception as exc:
-            log(f'  complete error: {exc}')
-            return
+    def complete(self, vendor: str, job_id: str, status: str, note: str, *, attempts: int = IMPORTANT_ATTEMPTS) -> None:
+        """Mark the job finished on the server. Raises ServerUnavailable."""
+        resp = self._send(
+            'POST', _endpoint(self.vendor_url(vendor), f'jobs/{job_id}/complete/'), what='complete',
+            attempts=attempts, json={'status': status, 'note': note[:2000]},
+        )
         if resp.status_code == 200:
             log(f'  job {job_id} marked {status}.')
         else:
-            log(f'  complete failed: HTTP {resp.status_code} {resp.text[:200]}')
+            log(f'  complete failed: HTTP {resp.status_code} {_short_body(resp)}')
+
+
+# --------------------------------------------------------------------------- #
+# Reporting results, with a local copy kept until the server has them          #
+# --------------------------------------------------------------------------- #
+
+def _keep_copy(path: Path | None, job_dir: Path) -> str:
+    """Copy a result file into the job folder: a later run the same day reuses the bot's output name."""
+    if path is None:
+        return ''
+    job_dir.mkdir(parents=True, exist_ok=True)
+    target = job_dir / ('result-' + path.name)
+    try:
+        shutil.copy2(path, target)
+        return str(target)
+    except OSError as exc:
+        log(f'  could not keep a copy of {path}: {exc}')
+        return str(path)
+
+
+def _save_pending(entry: dict[str, Any]) -> None:
+    job_dir = JOBS_DIR / entry['job_id']
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / PENDING_NAME).write_text(json.dumps(entry, indent=2), encoding='utf-8')
+
+
+def _deliver(server: Server, entry: dict[str, Any], *, attempts: int) -> None:
+    """Upload (if not done yet) then complete. Raises ServerUnavailable; progress is kept in ``entry``."""
+    if entry.get('upload') and not entry.get('uploaded'):
+        done = Path(entry['done']) if entry.get('done') else None
+        remaining = Path(entry['remaining']) if entry.get('remaining') else None
+        server.upload_results(
+            entry['vendor'], entry['job_id'], done, remaining, entry.get('exit_code'), entry['note'], attempts=attempts,
+        )
+        entry['uploaded'] = True
+    server.complete(entry['vendor'], entry['job_id'], entry['status'], entry['note'], attempts=attempts)
+
+
+def report(
+    server: Server, vendor: str, job_id: str, status: str, note: str, *,
+    done: Path | None = None, remaining: Path | None = None, exit_code: int | None = None,
+    upload: bool = False, attempts: int = IMPORTANT_ATTEMPTS,
+) -> None:
+    """Send a job's outcome. If the server stays unavailable, keep it on disk to send later."""
+    entry: dict[str, Any] = {
+        'vendor': vendor, 'job_id': job_id, 'status': status, 'note': note,
+        'exit_code': exit_code, 'upload': upload, 'uploaded': False,
+        'done': str(done) if done else '', 'remaining': str(remaining) if remaining else '',
+    }
+    try:
+        _deliver(server, entry, attempts=attempts)
+    except ServerUnavailable as exc:
+        job_dir = JOBS_DIR / job_id
+        entry['done'] = _keep_copy(done, job_dir) if done else ''
+        entry['remaining'] = _keep_copy(remaining, job_dir) if remaining else ''
+        _save_pending(entry)
+        log(f'  server still unavailable ({exc}). Results kept in {job_dir} and will be sent when it is back.')
+
+
+def flush_pending(server: Server) -> None:
+    """Send results that were kept while the server was down. One quiet try each; failures wait for the next loop."""
+    if not JOBS_DIR.is_dir():
+        return
+    for pending in sorted(JOBS_DIR.glob(f'*/{PENDING_NAME}')):
+        try:
+            entry = json.loads(pending.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            log(f'Unreadable saved result {pending}: {exc}')
+            continue
+        try:
+            _deliver(server, entry, attempts=1)
+        except ServerUnavailable:
+            _save_pending(entry)  # keeps "uploaded" so the files are not sent twice
+            return  # server still down; try again on the next loop
+        except Exception as exc:
+            log(f'Could not send saved results for job {entry.get("job_id")}: {exc!r}')
+            continue
+        log(f'Sent saved results for job {entry["job_id"]}.')
+        try:
+            pending.unlink()
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -348,26 +544,26 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
     spec = JOB_TYPES.get(job_type)
     bot_dir = bot_dirs.get(vendor)
     if spec is None or bot_dir is None or not bot_dir.is_dir():
-        server.complete(vendor, job_id, 'failed', f'This laptop cannot run {job_type}: bot folder not set or missing.')
+        report(server, vendor, job_id, 'failed', f'This laptop cannot run {job_type}: bot folder not set or missing.')
         return
     script_rel, out_rel, done_prefix, remain_prefix = spec
     script = bot_dir / script_rel
     if not script.is_file():
-        server.complete(vendor, job_id, 'failed', f'Bot script not found on {cfg.get("RUNNER_NAME") or "laptop"}: {script}')
+        report(server, vendor, job_id, 'failed', f'Bot script not found on {cfg.get("RUNNER_NAME") or "laptop"}: {script}')
         return
 
     problem = store_problem(bot_dir, store)
     if problem:
         who = cfg.get('RUNNER_NAME') or 'laptop'
         log(f'  cannot run store {store}: {problem}')
-        server.complete(vendor, job_id, 'failed', f'{who} cannot run {store}. {problem}')
+        report(server, vendor, job_id, 'failed', f'{who} cannot run {store}. {problem}')
         return
 
     excel = JOBS_DIR / job_id / _safe_name(job.get('file_name') or 'input.xlsx')
     try:
         server.download(job['file_url'], excel)
     except Exception as exc:
-        server.complete(vendor, job_id, 'failed', f'Could not download the Excel: {exc}')
+        report(server, vendor, job_id, 'failed', f'Could not download the Excel: {exc}')
         return
 
     # Arguments stay separate list items: paths contain spaces.
@@ -401,7 +597,7 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
     except KeyboardInterrupt:
         log('  runner stopped by user. Stopping the bot.')
         stop_bot(proc, port)
-        server.complete(vendor, job_id, 'failed', 'The laptop runner was stopped. Send the file again.')
+        report(server, vendor, job_id, 'failed', 'The laptop runner was stopped. Send the file again.', attempts=2)
         raise
 
     code = proc.returncode
@@ -416,8 +612,10 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
         if detail:
             note += '\nBot output:\n' + detail
     log(f'  bot exited with code {code}. done={done} remaining={remaining}')
-    server.upload_results(vendor, job_id, done, remaining, code, note)
-    server.complete(vendor, job_id, 'done' if (done or remaining) else 'failed', note)
+    report(
+        server, vendor, job_id, 'done' if (done or remaining) else 'failed', note,
+        done=done, remaining=remaining, exit_code=code, upload=True,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -457,6 +655,8 @@ def main() -> int:
     log(f'Listing Runner started. Polling {", ".join(vendors)} every {interval}s at {server.base}')
 
     while True:
+        # Results kept during an earlier outage go first.
+        flush_pending(server)
         # One job at a time: both bots share Chrome debug port and profiles.
         job = None
         for vendor in vendors:
@@ -471,7 +671,7 @@ def main() -> int:
                 raise
             except Exception as exc:
                 log(f'job crashed: {exc!r}')
-                server.complete(job['vendor'], job['job_id'], 'failed', f'Runner error: {exc!r}'[:500])
+                report(server, job['vendor'], job['job_id'], 'failed', f'Runner error: {exc!r}'[:500])
             if args.once:
                 return 0
             continue
