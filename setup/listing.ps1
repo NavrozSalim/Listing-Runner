@@ -1,10 +1,133 @@
 # One-click setup of a listing laptop. Started by the setup file downloaded from the app (Auto Bot, Laptops), which has
 # already put the bots in %USERPROFILE%\SellerPilotListingBot\app and given SPH_SERVER, SPH_TOKEN and SPH_ACCOUNT.
 # Running it again is safe: it keeps what is already there and carries on.
+# With -SignInOnly (the desktop icon "Listing bot sign in") it only asks the IP and the profile, and opens the shops.
+param([switch]$SignInOnly)
 $account = $env:SPH_ACCOUNT
 $title = "$account listing laptop setup"
-$steps = 6
+$steps = 8
 . (Join-Path $PSScriptRoot 'common.ps1')
+
+function Invoke-Setup($command) {
+    # Shows what it says, and returns its answer (the line "RESULT <json>") as a list.
+    $answer = $null
+    & $python -u listing_setup.py $command | ForEach-Object {
+        if ("$_".StartsWith('RESULT ')) { $answer = "$_".Substring(7) } else { Write-Host "  $_" }
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'This step did not work. Send a photo of this window.' }
+    # PowerShell 5.1: ConvertFrom-Json gives one array object, so it is unrolled with ForEach-Object.
+    if ($answer) { return @(($answer | ConvertFrom-Json) | ForEach-Object { $_ }) }
+}
+
+function Select-One($text, $names, $chosen, $button) {
+    # The number of the chosen line, or -1 when the window was closed.
+    $form = New-Object System.Windows.Forms.Form -Property @{
+        Text = $title; ClientSize = '640,400'; StartPosition = 'CenterScreen'; TopMost = $true
+        FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false
+        Font = (New-Object System.Drawing.Font 'Segoe UI', 10)
+    }
+    $label = New-Object System.Windows.Forms.Label -Property @{ Text = $text; Location = '16,12'; Size = '608,64' }
+    $list = New-Object System.Windows.Forms.ListBox -Property @{ Location = '16,80'; Size = '608,256'; HorizontalScrollbar = $true }
+    foreach ($name in $names) { [void]$list.Items.Add($name) }
+    $ok = New-Object System.Windows.Forms.Button -Property @{ Text = $button; Location = '444,352'; Size = '180,32'; Enabled = $false; DialogResult = 'OK' }
+    $list.Add_SelectedIndexChanged({ $ok.Enabled = $list.SelectedIndex -ge 0 })
+    $form.Controls.AddRange(@($label, $list, $ok))
+    if ($chosen -ge 0) { $list.SelectedIndex = $chosen }
+    $form.AcceptButton = $ok
+    try {
+        if ($form.ShowDialog() -ne 'OK') { return -1 }
+        return $list.SelectedIndex
+    } finally { $form.Dispose() }
+}
+
+function Get-ChosenIndex($rows) {
+    for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].chosen) { return $i } }
+    return -1
+}
+
+function Set-Connection {
+    # Which IP the shops see: one of the SoftEther connections of this laptop. Asked until the person says it is right.
+    while ($true) {
+        $found = @(Invoke-Setup 'connections')
+        if ($found.Count -eq 0) {
+            $answer = Show-Message ("No SoftEther connection was found on this laptop.`n`n" +
+                "Yes: use the laptop's own internet for $account.`n" +
+                "No: stop here. Add the connection in SoftEther VPN Client first, then start this again.") 'YesNo' 'Warning'
+            if ($answer -ne 'Yes') { throw 'Stopped: there is no SoftEther connection on this laptop yet.' }
+        }
+        $names = @($found | ForEach-Object { "$($_.name)     $($_.server)" + $(if ($_.on) { '     (connected now)' }) })
+        $names += "No VPN: this laptop's own internet"
+        $pick = 0
+        if ($found.Count) {
+            $pick = Select-One ("Which IP should the bot use for ${account}?`n" +
+                "These are the SoftEther connections of this laptop. The bot connects it before it opens a shop.") $names (Get-ChosenIndex $found) 'Connect this one'
+            if ($pick -lt 0) { throw 'Stopped: no IP was chosen.' }
+        }
+        $env:SPH_VPN = if ($pick -lt $found.Count) { $found[$pick].name } else { '' }
+        $result = @(Invoke-Setup 'connect')[0]
+        if (-not $result.ok) {
+            [void](Show-Message $result.why 'OK' 'Warning')
+            if ($found.Count -eq 0) { throw 'Stopped: this laptop has no internet.' }
+            continue
+        }
+        $through = if ($env:SPH_VPN) { "through $($env:SPH_VPN)" } else { 'on its own internet' }
+        $text = "This laptop now has the IP $($result.ip) ($through)."
+        if ($result.why) { $text += "`n`nTake care: $($result.why)" }
+        if ((Show-Message "$text`n`nIs this the right IP for ${account}?" 'YesNo' 'Question') -eq 'Yes') {
+            $env:SPH_IP = $result.ip
+            Write-Host "  IP $($result.ip) $through."
+            return
+        }
+        if ($found.Count -eq 0) { throw 'Stopped: the IP was not right.' }
+    }
+}
+
+function Set-Profile {
+    # Which Chrome profile the bot works in. True when a person still has to sign in there.
+    $found = @(Invoke-Setup 'profiles')
+    $pick = Select-One ("Which login profile should the bot use for ${account}?`n" +
+        "Chrome does not let a bot use a profile of your normal Chrome. If you choose one of those, you sign in one more " +
+        "time in the bot's own Chrome.") @($found | ForEach-Object { $_.text }) (Get-ChosenIndex $found) 'Use this profile'
+    if ($pick -lt 0) { throw 'Stopped: no login profile was chosen.' }
+    $env:SPH_CHROME = $found[$pick].chrome
+    $env:SPH_PROFILE = $found[$pick].profile
+    Write-Host "  $($found[$pick].text)"
+    return (-not $found[$pick].ready)
+}
+
+function Start-SignIn($new) {
+    # The shops in the chosen profile, on the chosen IP. The code of listing_setup.py sign-in.
+    $text = "Chrome now opens with two tabs: Reverb and Etsy.`n`n"
+    if ($new) { $text += "Sign in to the $account account in both tabs. Chrome closes by itself when both are signed in.`n`n" }
+    else { $text += "Signed in to $account in both? Then you do nothing, and Chrome closes by itself. If not, sign in there.`n`n" }
+    [void](Show-Message ($text + "$account has only one of the two shops? Sign in to that one, then close this Chrome."))
+    # -u: its messages show at once. Python keeps them until the end when they go through a pipe.
+    & $python -u listing_setup.py sign-in | Out-Host
+    return $LASTEXITCODE
+}
+
+function Stop-OldRunner {
+    # Two listing bots on one laptop would change the IP under each other while a shop is open.
+    while ($true) {
+        $old = @(Get-CimInstance Win32_Process | Where-Object {
+            $_.Name -like 'python*' -and $_.CommandLine -match 'poller\.py' -and $_.ExecutablePath -ne $python })
+        if ($old.Count -eq 0) { return }
+        $answer = Show-Message ("Another bot window is open on this laptop (python poller.py). Is it the old Listing Runner?`n`n" +
+            "Close that window when it has no job, and do not start it here again: two listing bots would change the IP " +
+            "under each other.`n`nOK: I closed it.`nCancel: it is another program, go on.") 'OKCancel' 'Warning'
+        if ($answer -ne 'OK') { return }
+    }
+}
+
+function Test-OtherAccount {
+    # One laptop runs one account. True when it may be set up for this one.
+    $file = Join-Path $root 'stores.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $true }
+    try { $now = @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).stores.PSObject.Properties.Name)[0] } catch { return $true }
+    if (-not $now -or $now -eq $account) { return $true }
+    return (Show-Message ("This laptop runs the listing jobs of $now. One laptop runs one account.`n`n" +
+        "Set it up for $account instead? The jobs of $now then no longer run here.") 'YesNo' 'Warning') -eq 'Yes'
+}
 
 function Add-Shortcuts {
     # Both files are outside the app folder, so an update never changes them while they run.
@@ -29,7 +152,9 @@ goto loop
 @echo off
 cd /d "%~dp0app\runner"
 title Listing bot sign in
-"..\..\python\python.exe" -u listing_setup.py sign-in
+set "SPH_ACCOUNT=$account"
+set "SPH_ROOT=%~dp0."
+powershell -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0app\runner\setup\listing.ps1" -SignInOnly
 echo.
 pause
 "@
@@ -44,13 +169,26 @@ pause
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {
-    if (-not $env:SPH_ROOT -or -not $env:SPH_TOKEN -or -not $account) {
+    if (-not $env:SPH_ROOT -or -not $account -or -not ($env:SPH_TOKEN -or $SignInOnly)) {
         throw 'Start setup with the file you downloaded from the app (Auto Bot, Laptops).'
     }
     $root = [System.IO.Path]::GetFullPath($env:SPH_ROOT).TrimEnd('\')
     $runner = Join-Path $root 'app\runner'
     $python = Join-Path $root 'python\python.exe'
     Set-Location -LiteralPath $runner
+    if ($SignInOnly) {
+        & $python -u listing_setup.py hold | Out-Host
+        if ($LASTEXITCODE -eq 5) {
+            throw ('The bot is working on a job, so its IP and profile stay as they are. Does it ask you to sign in? Do ' +
+                   "that in the bot's Chrome window. If not, start this again when the job is done.")
+        }
+        Set-Connection
+        $new = Set-Profile
+        Invoke-Setup 'save'
+        $result = Start-SignIn $new
+        exit $result
+    }
+    if (-not (Test-OtherAccount)) { Write-Host '  Nothing was changed.'; exit 0 }
     Write-Step 1 'Python'
     Install-Python
     Write-Step 2 'Libraries (this can take a few minutes)'
@@ -61,15 +199,15 @@ try {
     & $python listing_setup.py configure | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'The settings could not be saved.' }
     $start = Add-Shortcuts
-    Write-Step 5 "Sign in to Reverb and Etsy ($account)"
-    [void](Show-Message ("Chrome now opens with two tabs: Reverb and Etsy.`n`n" +
-        "Sign in to the $account account in both tabs. Chrome closes by itself when both are signed in.`n`n" +
-        "This is the bot's own Chrome, so sign in here even when your normal Chrome is signed in already.`n`n" +
-        "$account has only one of the two shops? Sign in to that one, then close this Chrome."))
-    # -u: its messages show at once. Python keeps them until the end when they go through a pipe.
-    & $python -u listing_setup.py sign-in | Out-Host
-    $result = $LASTEXITCODE
-    Write-Step 6 'Start the bot'
+    Stop-OldRunner
+    Write-Step 5 "IP for $account (SoftEther)"
+    Set-Connection
+    Write-Step 6 "Login profile for $account"
+    $new = Set-Profile
+    Invoke-Setup 'save'
+    Write-Step 7 "Reverb and Etsy ($account)"
+    $result = Start-SignIn $new
+    Write-Step 8 'Start the bot'
     Start-Process -FilePath $start -WorkingDirectory $root
     if ($result -eq 0) {
         [void](Show-Message ("The $account laptop is ready.`n`n" +
@@ -85,4 +223,6 @@ try {
     Write-Host ''
     Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
     exit 1
+} finally {
+    if ($SignInOnly -and $root) { Remove-Item -LiteralPath (Join-Path $root 'signing-in.txt') -ErrorAction SilentlyContinue }
 }

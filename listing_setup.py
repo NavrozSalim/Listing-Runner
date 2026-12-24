@@ -1,10 +1,18 @@
-"""One-click listing laptop: write its settings, and let a person sign in to the shops. Used by setup/listing.ps1.
+"""One-click listing laptop: its settings, its IP (SoftEther connection), its Chrome profile, and the sign-in to the
+shops. The windows that ask are in setup/listing.ps1, which calls:
 
     python listing_setup.py configure     (SPH_SERVER, SPH_TOKEN and SPH_ACCOUNT come from the setup file)
-    python listing_setup.py sign-in       (also the desktop icon "Listing bot sign in")
+    python listing_setup.py hold          no job starts while a person chooses; code 5 when the bot is working
+    python listing_setup.py connections   the SoftEther connections of this laptop
+    python listing_setup.py connect       connects SPH_VPN (empty: the laptop's own internet) and tells the IP
+    python listing_setup.py profiles      the Chrome profiles to choose from
+    python listing_setup.py save          writes down SPH_VPN, SPH_IP, SPH_CHROME and SPH_PROFILE
+    python listing_setup.py sign-in       opens the shops in that profile until both are signed in
 
-The bots' Chrome has its own folder with its own sign-ins. Nothing is typed here for the person.
+A choice is asked for with one line "RESULT <json>". Nothing is typed here for the person.
 """
+import csv
+import io
 import json
 import os
 import re
@@ -19,6 +27,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent          # %USERPROFILE%\SellerPilotListingBot: app (runner, reverb, etsy), chrome, data, python
 PORT = 9333                        # not 9222: a bot set up by hand on the same laptop uses that
 SIGN_IN_MINUTES = 60
+HOLD_MINUTES = 20                  # for the person at the IP and profile windows
+IP_CHANGE_SECONDS = 40             # after connecting, until the internet really goes through the connection
 SHOPS = {
     'Reverb': ('https://reverb.com/', '/my/', 'https://reverb.com/my/selling/listings'),
     'Etsy': ('https://www.etsy.com/', '/your/', 'https://www.etsy.com/your/shops/me/tools/listings'),
@@ -35,16 +45,165 @@ def configure(env=os.environ, root=ROOT):
     chrome.mkdir(parents=True, exist_ok=True)
     (root / 'data').mkdir(exist_ok=True)
     stores = root / 'stores.json'
-    stores.write_text(json.dumps({
-        'own_chrome': True, 'debug_port': PORT, 'chrome_user_data_dir': str(chrome),
-        'stores': {account: {'chrome_profile': 'Default'}},
-    }, indent=2), encoding='utf-8')
+    if this_account(root) != account:    # the same account keeps the IP and profile that were chosen before
+        write_stores(root, {
+            'own_chrome': True, 'debug_port': PORT, 'chrome_user_data_dir': str(chrome),
+            'stores': {account: {'chrome_profile': 'Default'}},
+        })
     (app / 'runner' / 'ingest.env').write_text('\n'.join([
         '# Written by setup. Do not share: the token connects this laptop to your account.',
         f'INGEST_BASE_URL={server}/api/v1/ingest/', f'INGEST_TOKEN={token}', 'ONE_CLICK=1', f'RUNNER_NAME={account} laptop',
         f'ROOT={root}', f'STORES_FILE={stores}', f"REVERB_BOT_DIR={app / 'reverb'}", f"ETSY_BOT_DIR={app / 'etsy'}", '',
     ]), encoding='utf-8')
     print(f'  This laptop runs the listing jobs of {account}.')
+    return 0
+
+
+def read_stores(root):
+    try:
+        return json.loads((Path(root) / 'stores.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_stores(root, cfg):
+    path = Path(root) / 'stores.json'
+    part = path.with_name('stores.json.new')
+    part.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+    part.replace(path)
+
+
+def this_account(root=ROOT):
+    """The account this laptop is set up for, or ''."""
+    return next(iter(read_stores(root).get('stores') or {}), '')
+
+
+# --- which IP: a connection of the SoftEther VPN Client ----------------------------------------------
+
+def find_vpncmd(env=os.environ):
+    bases = [Path(env[key]) for key in ('ProgramFiles', 'ProgramFiles(x86)') if env.get(key)]
+    return next((found for base in bases for found in sorted(base.glob('SoftEther VPN Client*/vpncmd.exe'))), None)
+
+
+def connections(vpncmd, run=subprocess.run):
+    """[{name, server, on}] of the SoftEther VPN Client on this laptop. Read only."""
+    if not vpncmd:
+        return []
+    try:
+        out = run([str(vpncmd), 'localhost', '/CLIENT', '/CSV', '/CMD', 'AccountList'], capture_output=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    # A line for the client, an empty line, the headings, then: name, status, server, hub, network adapter.
+    rows = [row for row in csv.reader(io.StringIO((out or b'').decode('utf-8', 'replace'))) if len(row) >= 5][1:]
+    return [{'name': row[0], 'server': re.sub(r'(:\d+)?\s*\(.*$', '', row[2]).strip(), 'on': row[1].strip().lower() != 'offline'}
+            for row in rows if row[0]]
+
+
+def connect(name, bot, vpncmd, found, say=print):
+    """Turn on this connection only ('' for none). {'ok', 'ip', 'why'}: ip is what the shops will see."""
+    others = [row['name'] for row in found if row['on'] and row['name'] != name]
+    already = any(row['on'] and row['name'] == name for row in found)
+    before = '' if already and not others else bot.read_ip()
+    for other in others:
+        say(f'Turning off the connection {other}.')
+        bot.run_vpncmd(vpncmd, ['AccountDisconnect', other], timeout=20)
+    if name:
+        say(f'Connecting {name}...')
+        if not (bot.vpn_account_status(vpncmd, name) == 'up' or (
+                bot.connect_store_vpn(vpncmd, name) and bot.wait_for_vpn(vpncmd, name))):
+            bot.run_vpncmd(vpncmd, ['AccountDisconnect', name], timeout=20)
+            return {'ok': False, 'ip': '', 'why': f'{name} does not connect. Connect it once by hand in SoftEther to see why, or choose another one.'}
+    ip, end = '', time.time() + IP_CHANGE_SECONDS
+    while time.time() < end:     # the internet goes through it a few seconds after it says connected
+        ip = bot.read_ip()
+        if ip and (ip != before or not (name or others)):
+            return {'ok': True, 'ip': ip, 'why': ''}
+        time.sleep(3)
+    if not ip:
+        return {'ok': False, 'ip': '', 'why': 'There is no internet with this choice. Choose another one.'}
+    return {'ok': True, 'ip': ip, 'why': '' if already or not name else 'The IP did not change.'}
+
+
+# --- which Chrome profile ------------------------------------------------------------------------------
+
+def normal_chrome(env=os.environ):
+    return Path(env.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'Google' / 'Chrome' / 'User Data'
+
+
+def old_bot_chromes(places=None):
+    """Chrome folders of listing bots set up by hand on this laptop, with the shops signed in."""
+    if places is None:
+        home = Path.home()
+        places = [Path('C:/'), Path('D:/'), home, home / 'Desktop', home / 'Documents', home / 'Downloads']
+    found = {}
+    for place in places:
+        for pattern in ('*/chrome_debug_data', '*/*/chrome_debug_data'):
+            try:
+                found.update({str(path).lower(): path for path in Path(place).glob(pattern) if path.is_dir()})
+            except OSError:
+                continue
+    return list(found.values())
+
+
+def profiles_in(folder):
+    """[(folder name, the name Chrome shows, email)]"""
+    try:
+        info = json.loads((folder / 'Local State').read_text(encoding='utf-8-sig'))['profile']['info_cache']
+    except Exception:
+        info = {}
+    names = [path.parent.name for path in folder.glob('*/Preferences') if re.fullmatch(r'Default|Profile \d+', path.parent.name)]
+    names.sort(key=lambda name: 0 if name == 'Default' else int(name.split()[-1]))
+    return [(name, str(info.get(name, {}).get('name') or name), str(info.get(name, {}).get('user_name') or '')) for name in names]
+
+
+def profiles(root=ROOT, normal=None, old=None):
+    """What the profile window shows: {text, chrome, profile, ready, chosen}.
+
+    ready: the bot can use this profile as it is, with its sign-ins. Chrome does not let any program control a profile
+    of the normal Chrome (since version 136), so for those the bot uses its own Chrome, where a person signs in once.
+    """
+    root, account, cfg = Path(root), this_account(root), read_stores(root)
+    own = root / 'chrome' / account
+    used = bool(profiles_in(own))
+    rows = [{'text': f'{account}   (the bot\'s own Chrome, ' + ('used before)' if used else 'new: sign in once)'),
+             'chrome': str(own), 'profile': 'Default', 'ready': used, 'name': account}]
+    for folder in old_bot_chromes() if old is None else old:
+        for profile, name, email in profiles_in(folder):
+            rows.append({'text': f'{name}{f"   {email}" if email else ""}   (the older bot in {folder.parent} uses this one)',
+                         'chrome': str(folder), 'profile': profile, 'ready': True, 'name': name})
+    for _, name, email in profiles_in(normal_chrome() if normal is None else normal):
+        rows.append({'text': f'{name}{f"   {email}" if email else ""}   (your normal Chrome: sign in once more for the bot)',
+                     'chrome': str(own), 'profile': 'Default', 'ready': False, 'name': name})
+    now = (cfg.get('chrome_user_data_dir'), ((cfg.get('stores') or {}).get(account) or {}).get('chrome_profile'))
+    named = [i for i, row in enumerate(rows) if row['ready'] and row['name'].strip().upper() == account]
+    chosen = next((i for i, row in enumerate(rows) if row['ready'] and (row['chrome'], row['profile']) == now),
+                  named[0] if named else 0)
+    return [{**row, 'chosen': i == chosen} for i, row in enumerate(rows)]
+
+
+def save(env=os.environ, root=ROOT, found=(), vpncmd=None):
+    """Write the chosen IP and profile where both bots and the runner read them."""
+    cfg, account = read_stores(root), this_account(root)
+    vpn = str(env.get('SPH_VPN') or '')
+    entry = {'chrome_profile': env.get('SPH_PROFILE') or 'Default'}
+    if vpn:
+        entry.update(vpn=vpn, ip=str(env.get('SPH_IP') or ''))
+    cfg.update(chrome_user_data_dir=env.get('SPH_CHROME') or str(Path(root) / 'chrome' / account), stores={account: entry},
+               vpncmd_path=str(vpncmd or ''), other_vpns=[row['name'] for row in found if row['name'] != vpn] if vpn else [])
+    write_stores(root, cfg)
+    return 0
+
+
+def hold(root=ROOT):
+    """Keep new jobs away while a person chooses. 5: a job is running, so its IP must stay as it is."""
+    marker = Path(root) / poller.SIGN_IN_NAME
+    marker.touch()
+    until = time.time() + HOLD_MINUTES * 60
+    os.utime(marker, (until, until))
+    time.sleep(3)      # a job that was being handed out right now shows itself
+    if bot_is_working(root):
+        marker.unlink(missing_ok=True)
+        return 5
     return 0
 
 
@@ -80,7 +239,7 @@ def shop_state(tabs, shop):
 
 
 def sign_in(root=ROOT, bot=None, say=print):
-    """0: signed in to both shops. 3: to one of them. 4: to none. 5: the bot is working on a job."""
+    """0: signed in to both shops. 3: to one of them. 4: to none. 5: the bot is working on a job. 6: not the chosen IP."""
     root = Path(root)
     if bot_is_working(root):
         say('The bot is working on a job right now, with its own Chrome window open.')
@@ -90,14 +249,19 @@ def sign_in(root=ROOT, bot=None, say=print):
     cfg = bot._load_config()
     chrome, folder, _ = bot.resolve_paths(cfg)
     port, account = int(cfg['debug_port']), next(iter(cfg['stores']))
-    marker = root / poller.SIGN_IN_NAME
+    entry, marker = cfg['stores'][account], root / poller.SIGN_IN_NAME
+    if entry.get('ip') and bot.read_ip() != entry['ip']:
+        say(f"This laptop does not have the IP {entry['ip']} of {account} now, so the shops were not opened.")
+        return 6
 
     def open_chrome(*urls):
         subprocess.Popen([str(chrome), f'--remote-debugging-port={port}', f'--user-data-dir={folder}',
-                          '--profile-directory=Default', '--no-first-run', '--no-default-browser-check', *urls])
+                          f"--profile-directory={entry.get('chrome_profile') or 'Default'}", '--no-first-run',
+                          '--no-default-browser-check', *urls])
 
     marker.touch()
     say(f'Chrome opens. Sign in to the {account} account in the Reverb tab and in the Etsy tab.')
+    say('Signed in already? Then it closes by itself after a few seconds.')
     say('No shop on one of them? Sign in to the other one, then close that Chrome window.')
     open_chrome(*(shop[2] for shop in SHOPS.values()))
     done, seen, lost, opened, closed = set(), {}, {}, False, 0
@@ -109,8 +273,12 @@ def sign_in(root=ROOT, bot=None, say=print):
             tabs = [tab for tab in bot.chrome_tabs(port) if tab.get('type') in (None, 'page')]
             if not tabs:
                 closed += 1
-                if closed >= (3 if opened else 45):
+                if closed >= (3 if opened else 90):
                     break
+                if not opened and closed == 10:
+                    say('Chrome does not answer. Close every other window of a listing bot\'s Chrome on this laptop.')
+                if not opened and closed in (25, 50, 75):
+                    open_chrome(*(shop[2] for shop in SHOPS.values()))
                 continue
             opened, closed = True, 0
             for shop in SHOPS:
@@ -136,9 +304,30 @@ def sign_in(root=ROOT, bot=None, say=print):
     return 0 if len(done) == len(SHOPS) else 3 if done else 4
 
 
-if __name__ == '__main__':
-    command = sys.argv[1] if len(sys.argv) > 1 else ''
-    if command not in ('configure', 'sign-in'):
+def main(command):
+    if command == 'configure':
+        return configure()
+    if command == 'hold':
+        return hold()
+    if command == 'sign-in':
+        return sign_in()
+    vpncmd = find_vpncmd()
+    if command == 'connections':
+        now = (read_stores(ROOT).get('stores') or {}).get(this_account(), {}).get('vpn')
+        result = [{**row, 'chosen': row['name'] == now if now else row['name'].strip().upper() == this_account()}
+                  for row in connections(vpncmd)]
+    elif command == 'connect':
+        result = connect(os.environ.get('SPH_VPN') or '', reverb_bot(), vpncmd, connections(vpncmd))
+    elif command == 'profiles':
+        result = profiles()
+    elif command == 'save':
+        return save(found=connections(vpncmd), vpncmd=vpncmd)
+    else:
         print(__doc__)
-        sys.exit(2)
-    sys.exit(configure() if command == 'configure' else sign_in())
+        return 2
+    print('RESULT ' + json.dumps(result), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else ''))

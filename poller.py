@@ -23,7 +23,7 @@ connection), the runner waits and tries again instead of failing:
 The bots, their stores.json, Chrome profiles and VPN settings are never changed here.
 
 A one-click laptop (ONE_CLICK=1 in ingest.env, written by setup) runs one account: its store settings come from
-STORES_FILE, the bots open Chrome themselves, and the runner updates itself between jobs (laptop_update.py).
+STORES_FILE (with the SoftEther connection, IP and Chrome profile chosen in setup), the bots open Chrome themselves, and the runner updates itself between jobs (laptop_update.py).
 
 Usage:
   python poller.py              # run forever
@@ -494,6 +494,15 @@ def store_problem(bot_dir: Path, store: str) -> str:
     return ''
 
 
+def _ip_options(bot_dir: Path, store: str) -> list[str]:
+    """One-click laptop: the bot connects the SoftEther connection chosen in setup and checks the IP before a shop is
+    opened. Without one the laptop's own internet is used."""
+    entry = (json.loads(_stores_file(bot_dir).read_text(encoding='utf-8')).get('stores') or {}).get(store.upper()) or {}
+    if not entry.get('vpn'):
+        return ['--no-vpn', '--skip-ip-check']
+    return [] if entry.get('ip') else ['--skip-ip-check']
+
+
 def runnable_stores(bot_dir: Path) -> list[str] | None:
     """Stores this laptop can run for a bot: in its stores.json with the Chrome profile present.
 
@@ -676,7 +685,7 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
     if store:
         args += ['--store', store]
     if cfg.get('ONE_CLICK') == '1':
-        args += ['--no-vpn', '--skip-ip-check']  # the account's own laptop: its own internet
+        args += _ip_options(bot_dir, store)
     status_path = excel.parent / STATUS_NAME
     status_path.unlink(missing_ok=True)
     port = _debug_port(bot_dir)
