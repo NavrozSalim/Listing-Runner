@@ -11,9 +11,10 @@ One laptop for one account (AMH, WMS, ...), for its Reverb and its Etsy jobs. No
    `%USERPROFILE%\SellerPilotListingBot`.
 2. Setup asks **which IP**: it lists the SoftEther connections of the laptop, connects the one you choose, shows the IP
    the laptop has then, and asks if it is right. "No VPN" uses the laptop's own internet.
-3. Setup asks **which login profile**: the bot's own Chrome, a profile of an older listing bot on this laptop (it keeps its
-   sign-ins), or a profile of the normal Chrome. Chrome does not let a bot work in the normal Chrome (since version 136),
-   so for that last kind you sign in one more time in the bot's own Chrome.
+3. The bot works in its own Chrome, named "AMH listing bot". It opens empty the first time: sign in to both shops once.
+   Chrome does not let a program work in a profile of the normal Chrome (since version 136,
+   https://developer.chrome.com/blog/remote-debugging-port). When an older listing bot is on the laptop, setup asks
+   **which login profile**, because the profiles of that bot can be used with their sign-ins.
 4. Chrome opens with a Reverb and an Etsy tab. Signed in already: it closes by itself. If not, sign in to both once.
 5. The bot starts, and from then on it starts with Windows. Desktop icons: **Listing bot** and **Listing bot sign in**.
 

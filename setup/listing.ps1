@@ -85,9 +85,12 @@ function Set-Connection {
 function Set-Profile {
     # Which Chrome profile the bot works in. True when a person still has to sign in there.
     $found = @(Invoke-Setup 'profiles')
-    $pick = Select-One ("Which login profile should the bot use for ${account}?`n" +
-        "Chrome does not let a bot use a profile of your normal Chrome. If you choose one of those, you sign in one more " +
-        "time in the bot's own Chrome.") @($found | ForEach-Object { $_.text }) (Get-ChosenIndex $found) 'Use this profile'
+    $pick = 0       # no older listing bot on this laptop: there is only the bot's own Chrome
+    if ($found.Count -gt 1) {
+        $pick = Select-One ("Which login profile should the bot use for ${account}?`n" +
+            "Your normal Chrome profiles are not in this list, because Chrome does not let a bot work in them. The bot has " +
+            'its own Chrome for that.') @($found | ForEach-Object { $_.text }) (Get-ChosenIndex $found) 'Use this profile'
+    }
     if ($pick -lt 0) { throw 'Stopped: no login profile was chosen.' }
     $env:SPH_CHROME = $found[$pick].chrome
     $env:SPH_PROFILE = $found[$pick].profile
@@ -97,9 +100,15 @@ function Set-Profile {
 
 function Start-SignIn($new) {
     # The shops in the chosen profile, on the chosen IP. The code of listing_setup.py sign-in.
-    $text = "Chrome now opens with two tabs: Reverb and Etsy.`n`n"
-    if ($new) { $text += "Sign in to the $account account in both tabs. Chrome closes by itself when both are signed in.`n`n" }
-    else { $text += "Signed in to $account in both? Then you do nothing, and Chrome closes by itself. If not, sign in there.`n`n" }
+    if ($new) {
+        $text = "Chrome does not let a bot work in your normal Chrome profiles. So the bot has its own Chrome for $account. " +
+            "Its name is '$account listing bot'.`n`n" +
+            "It opens now, new and empty, with two tabs: Reverb and Etsy. Sign in to the $account account in both tabs.`n`n" +
+            "You do this only once: the bot keeps these sign-ins. Chrome closes by itself when both are signed in.`n`n"
+    } else {
+        $text = "Chrome now opens with two tabs: Reverb and Etsy.`n`n" +
+            "Signed in to $account in both? Then you do nothing, and Chrome closes by itself. If not, sign in there.`n`n"
+    }
     [void](Show-Message ($text + "$account has only one of the two shops? Sign in to that one, then close this Chrome."))
     # -u: its messages show at once. Python keeps them until the end when they go through a pipe.
     & $python -u listing_setup.py sign-in | Out-Host

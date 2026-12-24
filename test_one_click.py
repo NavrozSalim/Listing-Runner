@@ -118,30 +118,45 @@ class ConnectionTests(unittest.TestCase):
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        self.root, self.normal, self.old = folder(self), folder(self), folder(self) / 'Reverb' / 'chrome_debug_data'
+        self.root, self.old = folder(self), folder(self) / 'Reverb' / 'chrome_debug_data'
         self.own = self.root / 'chrome' / 'AMH'
         listing_setup.write_stores(self.root, {'chrome_user_data_dir': str(self.own), 'stores': {'AMH': {'chrome_profile': 'Default'}}})
-        self.chrome(self.normal, {'Default': 'Me', 'Profile 2': 'AMH'})
         self.chrome(self.old, {'Profile 10': 'IQ', 'Profile 9': 'amh'})
 
     def chrome(self, path, names):
         for name in (*names, 'System Profile'):
             (path / name).mkdir(parents=True)
             (path / name / 'Preferences').write_text('{}')
-        info = {name: {'name': shown, 'user_name': 'a@b.c' if shown == 'Me' else ''} for name, shown in names.items()}
+        info = {name: {'name': shown, 'user_name': 'a@b.c' if shown == 'IQ' else ''} for name, shown in names.items()}
         (path / 'Local State').write_text(json.dumps({'profile': {'info_cache': info}}))
 
     def list(self):
-        return listing_setup.profiles(self.root, self.normal, [self.old])
+        return listing_setup.profiles(self.root, [self.old])
 
     def test_what_the_person_can_choose(self):
         rows = self.list()
         self.assertEqual([(r['name'], r['profile'], r['ready']) for r in rows], [
-            ('AMH', 'Default', False), ('amh', 'Profile 9', True), ('IQ', 'Profile 10', True), ('Me', 'Default', False), ('AMH', 'Default', False)])
-        self.assertEqual([r['chosen'] for r in rows], [False, True, False, False, False])     # signed in, and named AMH
-        self.assertIn('a@b.c', rows[3]['text'])
-        # A profile of the normal Chrome is never handed to the bot: Chrome would not let it in.
-        self.assertEqual({r['chrome'] for r in rows}, {str(self.own), str(self.old)})
+            ('AMH', 'Default', False), ('amh', 'Profile 9', True), ('IQ', 'Profile 10', True)])
+        self.assertEqual([r['chosen'] for r in rows], [False, True, False])     # signed in, and named AMH
+        self.assertIn('a@b.c', rows[2]['text'])
+
+    def test_the_bots_own_chrome_is_named_and_remembers_the_sign_in(self):
+        listing_setup.save({}, self.root)
+        state = lambda: json.loads((self.own / 'Local State').read_text())['profile']['info_cache']['Default']['name']
+        prefs = self.own / 'Default' / 'Preferences'
+        self.assertEqual((state(), json.loads(prefs.read_text())['profile']['name']), ('AMH listing bot',) * 2)
+        self.assertFalse(self.list()[0]['ready'])       # opened before is not signed in
+        (self.own / listing_setup.SIGNED_IN_NAME).write_text('Reverb')
+        self.assertIn('signed in before', self.list()[0]['text'])
+        prefs.write_text('{"extensions": {"a": 1}, "profile": {"name": "Your Chrome", "x": 2}}')
+        listing_setup.save({}, self.root)               # everything else in it stays
+        self.assertEqual(json.loads(prefs.read_text()), {'extensions': {'a': 1}, 'profile': {'name': 'AMH listing bot', 'x': 2}})
+        prefs.write_text('broken')
+        listing_setup.save({}, self.root)
+        self.assertEqual(prefs.read_text(), 'broken')
+        before = (self.old / 'Local State').read_text()
+        listing_setup.save({'SPH_CHROME': str(self.old), 'SPH_PROFILE': 'Profile 9'}, self.root)
+        self.assertEqual((self.old / 'Local State').read_text(), before)     # the older bot's Chrome is left as it is
 
     def test_the_last_choice_is_shown_again(self):
         listing_setup.save({'SPH_CHROME': str(self.old), 'SPH_PROFILE': 'Profile 10'}, self.root)
@@ -168,6 +183,8 @@ class SignInTests(unittest.TestCase):
     def sign_in(self, looks, entry=None, ip=''):
         """looks: the open tabs at each look (addresses); the last one stays."""
         root, says, opened = folder(self), [], []
+        own = root / 'chrome' / 'AMH'
+        own.mkdir(parents=True)
         steps = iter(looks)
         state = {'tabs': []}
 
@@ -177,7 +194,7 @@ class SignInTests(unittest.TestCase):
 
         bot = SimpleNamespace(
             _load_config=lambda: {'debug_port': 9333, 'stores': {'AMH': entry or {}}}, chrome_tabs=tabs, read_ip=lambda: ip,
-            resolve_paths=lambda cfg: (Path('chrome.exe'), root / 'chrome', None), close_bot_chrome=mock.Mock())
+            resolve_paths=lambda cfg: (Path('chrome.exe'), own, None), close_bot_chrome=mock.Mock())
         clock = [0.0]
         with mock.patch.object(listing_setup.subprocess, 'Popen', side_effect=opened.append), \
                 mock.patch.object(poller, 'JOBS_DIR', root / 'jobs'), \
@@ -186,6 +203,7 @@ class SignInTests(unittest.TestCase):
             code = listing_setup.sign_in(root, bot, says.append)
         self.assertFalse((root / poller.SIGN_IN_NAME).exists())
         self.assertEqual(bot.close_bot_chrome.called, code != 6)
+        self.assertEqual((own / listing_setup.SIGNED_IN_NAME).exists(), code in (0, 3))
         return code, '\n'.join(says), opened
 
     def test_both_shops(self):
@@ -451,13 +469,16 @@ class SetupScriptTests(unittest.TestCase):
             function Invoke-Setup($command) { return @([pscustomobject]@{text='AMH (normal)';chrome='C:/c';profile='Default';ready=$false;chosen=$false}, [pscustomobject]@{text='b';chrome='C:/d';profile='Profile 2';ready=$true;chosen=$true}) }
             $new = Set-Profile
             Write-Host "new=$new $env:SPH_CHROME $env:SPH_PROFILE"
+            function Invoke-Setup($command) { return @([pscustomobject]@{text='only one';chrome='C:/e';profile='Default';ready=$false;chosen=$true}) }
+            $new = Set-Profile
+            Write-Host "new=$new $env:SPH_CHROME"
             function Show-Message($text, $buttons, $icon) { Write-Host $text.Split('.')[0]; return 'No' }
             Write-Host "first=$(Test-OtherAccount)"
             Set-Content (Join-Path $root 'stores.json') '{"stores": {"AMH": {}}}'
             Write-Host "same=$(Test-OtherAccount)"
             Set-Content (Join-Path $root 'stores.json') '{"stores": {"IQ": {"vpn": "x"}}}'
             Write-Host "other=$(Test-OtherAccount)" """)
-        self.assertEqual(lines, ['chosen=1', 'AMH (normal)', 'new=True C:/c Default', 'first=True', 'same=True',
+        self.assertEqual(lines, ['chosen=1', 'AMH (normal)', 'new=True C:/c Default', 'only one', 'new=True C:/e', 'first=True', 'same=True',
                                  'This laptop runs the listing jobs of IQ', 'other=False'])
 
     def test_answers_of_python_are_read(self):

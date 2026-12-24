@@ -29,6 +29,7 @@ PORT = 9333                        # not 9222: a bot set up by hand on the same 
 SIGN_IN_MINUTES = 60
 HOLD_MINUTES = 20                  # for the person at the IP and profile windows
 IP_CHANGE_SECONDS = 40             # after connecting, until the internet really goes through the connection
+SIGNED_IN_NAME = 'signed-in.txt'   # in the bot's own Chrome folder: a person signed in there
 SHOPS = {
     'Reverb': ('https://reverb.com/', '/my/', 'https://reverb.com/my/selling/listings'),
     'Etsy': ('https://www.etsy.com/', '/your/', 'https://www.etsy.com/your/shops/me/tools/listings'),
@@ -126,10 +127,6 @@ def connect(name, bot, vpncmd, found, say=print):
 
 # --- which Chrome profile ------------------------------------------------------------------------------
 
-def normal_chrome(env=os.environ):
-    return Path(env.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'Google' / 'Chrome' / 'User Data'
-
-
 def old_bot_chromes(places=None):
     """Chrome folders of listing bots set up by hand on this laptop, with the shops signed in."""
     if places is None:
@@ -156,29 +153,42 @@ def profiles_in(folder):
     return [(name, str(info.get(name, {}).get('name') or name), str(info.get(name, {}).get('user_name') or '')) for name in names]
 
 
-def profiles(root=ROOT, normal=None, old=None):
-    """What the profile window shows: {text, chrome, profile, ready, chosen}.
+def profiles(root=ROOT, old=None):
+    """What the profile window shows: {text, chrome, profile, ready, chosen}. ready: signed in there before.
 
-    ready: the bot can use this profile as it is, with its sign-ins. Chrome does not let any program control a profile
-    of the normal Chrome (since version 136), so for those the bot uses its own Chrome, where a person signs in once.
+    Profiles of the normal Chrome are not in it: since version 136 Chrome does not let any program work in them, and a
+    copy opens signed out. So the bot has its own Chrome for the account, where a person signs in once.
     """
     root, account, cfg = Path(root), this_account(root), read_stores(root)
     own = root / 'chrome' / account
-    used = bool(profiles_in(own))
-    rows = [{'text': f'{account}   (the bot\'s own Chrome, ' + ('used before)' if used else 'new: sign in once)'),
+    used = (own / SIGNED_IN_NAME).exists()
+    rows = [{'text': f'{account}   (the bot\'s own Chrome, ' + ('signed in before)' if used else 'new: sign in once)'),
              'chrome': str(own), 'profile': 'Default', 'ready': used, 'name': account}]
     for folder in old_bot_chromes() if old is None else old:
         for profile, name, email in profiles_in(folder):
             rows.append({'text': f'{name}{f"   {email}" if email else ""}   (the older bot in {folder.parent} uses this one)',
                          'chrome': str(folder), 'profile': profile, 'ready': True, 'name': name})
-    for _, name, email in profiles_in(normal_chrome() if normal is None else normal):
-        rows.append({'text': f'{name}{f"   {email}" if email else ""}   (your normal Chrome: sign in once more for the bot)',
-                     'chrome': str(own), 'profile': 'Default', 'ready': False, 'name': name})
     now = (cfg.get('chrome_user_data_dir'), ((cfg.get('stores') or {}).get(account) or {}).get('chrome_profile'))
     named = [i for i, row in enumerate(rows) if row['ready'] and row['name'].strip().upper() == account]
     chosen = next((i for i, row in enumerate(rows) if row['ready'] and (row['chrome'], row['profile']) == now),
                   named[0] if named else 0)
     return [{**row, 'chosen': i == chosen} for i, row in enumerate(rows)]
+
+
+def name_chrome(folder, name):
+    """Show the account's name on the bot's own Chrome, so a person knows which Chrome this is. Only while it is closed."""
+    shown = {'name': name, 'is_using_default_name': False}
+    for path, place in ((folder / 'Default' / 'Preferences', lambda data: data.setdefault('profile', {})),
+                        (folder / 'Local State', lambda data: data.setdefault('profile', {}).setdefault('info_cache', {}).setdefault('Default', {}))):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            place(data).update(shown if path.name == 'Local State' else {'name': name})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(path.name + '.new')
+            part.write_text(json.dumps(data), encoding='utf-8')
+            part.replace(path)
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue        # only a name: Chrome works without it
 
 
 def save(env=os.environ, root=ROOT, found=(), vpncmd=None):
@@ -191,6 +201,9 @@ def save(env=os.environ, root=ROOT, found=(), vpncmd=None):
     cfg.update(chrome_user_data_dir=env.get('SPH_CHROME') or str(Path(root) / 'chrome' / account), stores={account: entry},
                vpncmd_path=str(vpncmd or ''), other_vpns=[row['name'] for row in found if row['name'] != vpn] if vpn else [])
     write_stores(root, cfg)
+    own = Path(root) / 'chrome' / account
+    if Path(cfg['chrome_user_data_dir']) == own:
+        name_chrome(own, f'{account} listing bot')
     return 0
 
 
@@ -296,6 +309,8 @@ def sign_in(root=ROOT, bot=None, say=print):
         bot.close_bot_chrome(port)      # asks it to close, so Chrome keeps the sign-ins
     finally:
         marker.unlink(missing_ok=True)
+    if done and Path(folder) == root / 'chrome' / account and Path(folder).is_dir():
+        (Path(folder) / SIGNED_IN_NAME).write_text(', '.join(sorted(done)), encoding='utf-8')
     for shop in SHOPS:
         if shop not in done:
             say(f'  {shop}: NOT signed in.')
