@@ -44,8 +44,12 @@ def current_version(app=APP):
 
 
 def _get(cfg, path, http, timeout):
-    r = http.get(cfg['INGEST_BASE_URL'].rstrip('/') + path, headers={'Authorization': f"Bearer {cfg['INGEST_TOKEN']}"},
-                 timeout=timeout)
+    # A laptop with several accounts has a token for each. One that was moved to another laptop no longer works.
+    tokens = dict.fromkeys([cfg['INGEST_TOKEN'], *(value for key, value in cfg.items() if key.startswith('TOKEN_') and value)])
+    for token in tokens:
+        r = http.get(cfg['INGEST_BASE_URL'].rstrip('/') + path, headers={'Authorization': f'Bearer {token}'}, timeout=timeout)
+        if r.status_code not in (401, 403):
+            break
     r.raise_for_status()
     return r
 

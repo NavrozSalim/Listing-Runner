@@ -1,7 +1,9 @@
-"""One-click listing laptop: its settings, its IP (SoftEther connection), its Chrome profile, and the sign-in to the
-shops. The windows that ask are in setup/listing.ps1, which calls:
+"""One-click listing laptop: the settings of its accounts. Each account has its own file (stores-<account>.json) with its
+IP (SoftEther connection), its Chrome and its marketplaces, so a laptop can run several accounts, one job at a time.
+The windows that ask are in setup/listing.ps1, which calls these for the account in SPH_ACCOUNT:
 
     python listing_setup.py configure     (SPH_SERVER, SPH_TOKEN and SPH_ACCOUNT come from the setup file)
+    python listing_setup.py accounts      the accounts of this laptop
     python listing_setup.py hold          no job starts while a person chooses; code 5 when the bot is working
     python listing_setup.py connections   the SoftEther connections of this laptop
     python listing_setup.py connect       connects SPH_VPN (empty: the laptop's own internet) and tells the IP
@@ -10,6 +12,7 @@ shops. The windows that ask are in setup/listing.ps1, which calls:
     python listing_setup.py save          writes down SPH_VPN, SPH_IP, SPH_CHROME and SPH_PROFILE
     python listing_setup.py sign-in       opens the shops of SPH_SHOPS in that profile until they are signed in
     python listing_setup.py ask-missing   (started by the runner) asks to sign in to a shop that is not signed in yet
+    python listing_setup.py prepare       (started by the runner) no Chrome and no IP of another account before a job
 
 A choice is asked for with one line "RESULT <json>". Nothing is typed here for the person.
 """
@@ -50,45 +53,59 @@ def configure(env=os.environ, root=ROOT):
     chrome = root / 'chrome' / account   # per account, so another account never gets these sign-ins
     chrome.mkdir(parents=True, exist_ok=True)
     (root / 'data').mkdir(exist_ok=True)
-    stores = root / 'stores.json'
-    if this_account(root) != account:    # the same account keeps the IP and profile that were chosen before
+    files, settings = poller.account_files(root), app / 'runner' / 'ingest.env'
+    tokens = {**poller.account_tokens(poller.load_env(settings), files), account: token}     # the others keep theirs
+    if account not in files:             # the same account keeps the IP and profile that were chosen before
         write_stores(root, {
             'own_chrome': True, 'debug_port': PORT, 'chrome_user_data_dir': str(chrome),
             'stores': {account: {'chrome_profile': 'Default'}},
         })
-    (app / 'runner' / 'ingest.env').write_text('\n'.join([
-        '# Written by setup. Do not share: the token connects this laptop to your account.',
-        f'INGEST_BASE_URL={server}/api/v1/ingest/', f'INGEST_TOKEN={token}', 'ONE_CLICK=1', f'RUNNER_NAME={account} laptop',
-        f'ROOT={root}', f'STORES_FILE={stores}', f"REVERB_BOT_DIR={app / 'reverb'}", f"ETSY_BOT_DIR={app / 'etsy'}", '',
+    names = sorted(name for name in poller.account_files(root) if name in tokens)
+    settings.write_text('\n'.join([
+        '# Written by setup. Do not share: the tokens connect this laptop to your account.',
+        f'INGEST_BASE_URL={server}/api/v1/ingest/', f'INGEST_TOKEN={token}', *(f'TOKEN_{name}={tokens[name]}' for name in names),
+        'ONE_CLICK=1', f"RUNNER_NAME={', '.join(names)} laptop", f'ROOT={root}',
+        f"REVERB_BOT_DIR={app / 'reverb'}", f"ETSY_BOT_DIR={app / 'etsy'}", '',
     ]), encoding='utf-8')
-    print(f'  This laptop runs the listing jobs of {account}.')
+    print(f"  This laptop runs the listing jobs of {' and '.join(names)}.")
     return 0
 
 
-def read_stores(root):
+def stores_path(root, account):
+    """The settings file of an account. A laptop set up before it could have several accounts has it in stores.json."""
+    return poller.account_files(root).get(account) or Path(root) / f'stores-{account}.json'
+
+
+def read_stores(root, account=''):
     try:
-        return json.loads((Path(root) / 'stores.json').read_text(encoding='utf-8'))
+        return json.loads(stores_path(root, account or this_account(root)).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
 
 
 def write_stores(root, cfg):
-    path = Path(root) / 'stores.json'
-    part = path.with_name('stores.json.new')
+    path = stores_path(root, next(iter(cfg['stores'])))
+    part = path.with_name(path.name + '.new')
     part.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     part.replace(path)
 
 
 def this_account(root=ROOT):
-    """The account this laptop is set up for, or ''."""
-    return next(iter(read_stores(root).get('stores') or {}), '')
+    """The account that is set up now (SPH_ACCOUNT), else the first one of this laptop, or ''."""
+    names, now = sorted(poller.account_files(root)), os.environ.get('SPH_ACCOUNT') or ''
+    return now if now in names else next(iter(names), '')
+
+
+def other_accounts(root, account):
+    """{account: its settings} of the other accounts on this laptop."""
+    return {name: read_stores(root, name) for name in sorted(poller.account_files(root)) if name != account}
 
 
 # --- which marketplaces the account has on this laptop -------------------------------------------------
 
-def active_shops(root=ROOT):
+def active_shops(root=ROOT, account=''):
     """The shops this laptop works for ("Reverb", "Etsy"). None: never asked, then both."""
-    cfg = read_stores(root)
+    cfg = read_stores(root, account)
     names = cfg.get('shops')
     if names is None:   # set up before setup asked this: the shops that were signed in then
         try:
@@ -113,17 +130,35 @@ def popup(text, title, seconds=ASK_SECONDS, run=subprocess.run):
     return (out or '').strip() == '6'
 
 
-def ask_missing(window='', root=ROOT, ask=popup, bot=None, say=print):
+def ask_missing(window='', root=ROOT, ask=popup, bot=None, say=print, accounts=()):
     """The bot starts: does the person want to sign in to the shop that is not signed in here yet? Once per window of
     the bot (``window``), so not again after an update. Without an answer the bot starts with the shops it has."""
-    root, account, known = Path(root), this_account(root), active_shops(root)
-    missing = [shop for shop in SHOPS if known and shop not in known]
+    root, missing = Path(root), {}
+    for account in accounts or sorted(poller.account_files(root)):
+        known = active_shops(root, account)
+        if known and len(known) < len(SHOPS):
+            missing[account] = [shop for shop in SHOPS if shop not in known]
     asked = root / 'data' / ASKED_NAME
     last, age = (asked.read_text(encoding='utf-8'), time.time() - asked.stat().st_mtime) if asked.exists() else ('', 0)
     asked.parent.mkdir(exist_ok=True)
     asked.write_text(window, encoding='utf-8')
     if not missing or (window and last == window) or (last == 'setup' and age < 600):    # setup asked it just now
         return 0
+    if len(missing) > 1:        # one question first, not one after the other when nobody is there
+        lines = '\n'.join(f"{account}: {' and '.join(shops)}" for account, shops in missing.items())
+        say('Some accounts are not signed in everywhere on this laptop. A window asks if you want to do that now.')
+        if not ask(f'Not signed in on this laptop yet:\n\n{lines}\n\nDo you want to sign in now? It then asks for each one.\n\n'
+                   f'No answer in {ASK_SECONDS} seconds: the bot starts with what it has.', 'Listing bot'):
+            say('The bot starts with what it has. It asks again when you start it the next time.')
+            return 0
+    for account, shops in missing.items():
+        os.environ['SPH_ACCOUNT'] = account
+        code = ask_one(account, shops, root, ask, bot, say)
+    return code
+
+
+def ask_one(account, missing, root, ask, bot, say):
+    known = active_shops(root, account)
     shops, have = ' and '.join(missing), ' and '.join(known)
     say(f'{account} is not signed in to {shops} on this laptop. A window asks if you want to do that now.')
     if not ask(f'{account} is not signed in to {shops} on this laptop yet.\n\nDo you want to sign in to {shops} now?\n\n'
@@ -131,9 +166,11 @@ def ask_missing(window='', root=ROOT, ask=popup, bot=None, say=print):
         say(f'The bot runs {have} jobs only. It asks again when you start it the next time.')
         return 0
     bot = bot or reverb_bot(root)
-    entry, vpncmd = read_stores(root)['stores'][account], find_vpncmd()
-    if entry.get('vpn'):    # the shop must see the chosen IP from the first page on
-        result = connect(entry['vpn'], bot, vpncmd, connections(vpncmd), say)
+    cfg, vpncmd = read_stores(root, account), find_vpncmd()
+    vpn = cfg['stores'][account].get('vpn') or ''
+    close_chrome(bot, cfg)
+    if vpn or other_accounts(root, account):    # the shop must see the IP of this account from the first page on
+        result = connect(vpn, bot, vpncmd, connections(vpncmd), say)
         if not result['ok']:
             say(f"{result['why']} So {shops} was not opened. The bot starts with {have} only.")
             return 0
@@ -169,6 +206,15 @@ def connect(name, bot, vpncmd, found, say=print):
     for other in others:
         say(f'Turning off the connection {other}.')
         bot.run_vpncmd(vpncmd, ['AccountDisconnect', other], timeout=20)
+    if others and name and not already:
+        # The laptop's own IP comes back first. It must not be taken for the IP of the new connection.
+        end = time.time() + IP_CHANGE_SECONDS
+        while time.time() < end:
+            time.sleep(3)
+            own = bot.read_ip()
+            if own and own != before:
+                before = own
+                break
     if name:
         say(f'Connecting {name}...')
         if not (bot.vpn_account_status(vpncmd, name) == 'up' or (
@@ -229,6 +275,10 @@ def profiles(root=ROOT, old=None):
         for profile, name, email in profiles_in(folder):
             rows.append({'text': f'{name}{f"   {email}" if email else ""}   (the older bot in {folder.parent} uses this one)',
                          'chrome': str(folder), 'profile': profile, 'ready': True, 'name': name})
+    # Never the sign-ins of another account on this laptop: its products would go to the wrong shop.
+    taken = {(other.get('chrome_user_data_dir'), other['stores'][name].get('chrome_profile') or 'Default')
+             for name, other in other_accounts(root, account).items()}
+    rows = [row for row in rows if (row['chrome'], row['profile']) not in taken]
     now = (cfg.get('chrome_user_data_dir'), ((cfg.get('stores') or {}).get(account) or {}).get('chrome_profile'))
     named = [i for i, row in enumerate(rows) if row['ready'] and row['name'].strip().upper() == account]
     chosen = next((i for i, row in enumerate(rows) if row['ready'] and (row['chrome'], row['profile']) == now),
@@ -284,9 +334,39 @@ def hold(root=ROOT):
     return 0
 
 
+def close_chrome(bot, cfg):
+    """All accounts use one debug port, so a Chrome that is still open there can be another account's. True: none is open."""
+    port = int(cfg.get('debug_port') or PORT)
+    bot.close_bot_chrome(port)
+    return not bot.chrome_tabs(port)
+
+
+def prepare(account, root=ROOT, bot=None, vpncmd=None, found=(), say=print):
+    """Before a job on a laptop with several accounts: {'ok', 'why'}. The account before this one leaves nothing behind:
+    first its Chrome is closed, then its IP is turned off. The bot itself connects the account's own connection and
+    checks the IP before it opens the shop."""
+    bot, cfg = bot or reverb_bot(root), read_stores(root, account)
+    vpn = cfg['stores'][account].get('vpn') or ''
+    if not close_chrome(bot, cfg):
+        return {'ok': False, 'why': 'A Chrome window of the listing bot is still open and does not close. Close it on the laptop.'}
+    if vpn:
+        for row in found:
+            if row['on'] and row['name'] != vpn:
+                say(f"Turning off the connection {row['name']}.")
+                bot.run_vpncmd(vpncmd, ['AccountDisconnect', row['name']], timeout=20)
+        return {'ok': True, 'why': ''}
+    result = connect('', bot, vpncmd, found, say)
+    theirs = {entry.get('ip'): name for name, other in other_accounts(root, account).items()
+              for entry in other['stores'].values() if entry.get('vpn') and entry.get('ip')}
+    if result['ok'] and result['ip'] in theirs:
+        return {'ok': False, 'why': f"The laptop still has the IP {result['ip']} of {theirs[result['ip']]}. "
+                                    f'{account} uses the laptop\'s own internet.'}
+    return {'ok': result['ok'], 'why': '' if result['ok'] else 'The laptop has no internet without a SoftEther connection.'}
+
+
 def reverb_bot(root=ROOT):
     """The Reverb bot's own functions to find, look at and close the bots' Chrome."""
-    os.environ['LISTING_BOT_STORES'] = str(Path(root) / 'stores.json')
+    os.environ['LISTING_BOT_STORES'] = str(stores_path(root, this_account(root)))
     sys.path.insert(0, str(Path(root) / 'app' / 'reverb' / 'create_listing'))
     import create_listing
 
@@ -294,7 +374,7 @@ def reverb_bot(root=ROOT):
 
 
 def bot_is_working(root=ROOT):
-    if not list(poller.JOBS_DIR.glob(f'*/{poller.RUNNING_NAME}')):
+    if not any(list(poller.JOBS_DIR.glob(f'*/{name}')) for name in (poller.RUNNING_NAME, poller.WORKING_NAME)):
         return False
     if poller.only_one(Path(root)):     # the bot is not running: the file is left from a restart
         poller._lock.close()
@@ -325,7 +405,7 @@ def sign_in(root=ROOT, bot=None, say=print, shops=None, keep=None, minutes=SIGN_
         say('Does it ask you to sign in? Then do it in that window. If not, wait until the job is done.')
         return 5
     bot = bot or reverb_bot(root)
-    cfg = bot._load_config()
+    cfg = read_stores(root)
     chrome, folder, _ = bot.resolve_paths(cfg)
     port, account = int(cfg['debug_port']), next(iter(cfg['stores']))
     entry, marker = cfg['stores'][account], root / poller.SIGN_IN_NAME
@@ -404,14 +484,22 @@ def main(command):
         (ROOT / 'data' / ASKED_NAME).write_text('setup', encoding='utf-8')
         return code
     if command == 'ask-missing':
-        return ask_missing(sys.argv[2] if len(sys.argv) > 2 else '')
+        return ask_missing(sys.argv[2] if len(sys.argv) > 2 else '', accounts=sys.argv[3:])
     vpncmd = find_vpncmd()
     if command == 'connections':
         now = (read_stores(ROOT).get('stores') or {}).get(this_account(), {}).get('vpn')
-        result = [{**row, 'chosen': row['name'] == now if now else row['name'].strip().upper() == this_account()}
-                  for row in connections(vpncmd)]
+        used = [(name, cfg['stores'][name].get('vpn')) for name, cfg in other_accounts(ROOT, this_account()).items()]
+        result = [{**row, 'chosen': row['name'] == now if now else row['name'].strip().upper() == this_account(),
+                   'used': ', '.join(name for name, vpn in used if vpn == row['name'])} for row in connections(vpncmd)]
+    elif command == 'accounts':
+        result = [{'name': name, 'text': f"{name}   ({' and '.join(active_shops(ROOT, name) or SHOPS)})", 'chosen': name == this_account()}
+                  for name in sorted(poller.account_files(ROOT))]
     elif command == 'connect':
-        result = connect(os.environ.get('SPH_VPN') or '', reverb_bot(), vpncmd, connections(vpncmd))
+        bot = reverb_bot()
+        close_chrome(bot, read_stores(ROOT))    # a shop that is still open must not see the IP change
+        result = connect(os.environ.get('SPH_VPN') or '', bot, vpncmd, connections(vpncmd))
+    elif command == 'prepare':
+        result = prepare(this_account(), vpncmd=vpncmd, found=connections(vpncmd))
     elif command == 'shops':
         result = [{'name': shop, 'chosen': shop in (active_shops() or SHOPS)} for shop in SHOPS]
     elif command == 'profiles':

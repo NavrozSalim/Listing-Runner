@@ -111,7 +111,7 @@ class RetryDeliveryTests(unittest.TestCase):
 
         out.unlink()  # the bot's own copy may be replaced; the kept copy is what is sent
         with mock.patch.object(poller.requests, 'request', return_value=FakeResponse(200, {'stats': {}})) as req:
-            poller.flush_pending(make_server())
+            poller.flush_pending([make_server()])
         self.assertEqual(req.call_count, 2)  # upload, then complete
         self.assertFalse(pending.exists())
 
@@ -119,7 +119,7 @@ class RetryDeliveryTests(unittest.TestCase):
         poller._save_pending({'vendor': 'reverb', 'job_id': 'j8', 'status': 'failed', 'note': 'x',
                               'exit_code': None, 'upload': False, 'uploaded': False, 'done': '', 'remaining': ''})
         with mock.patch.object(poller.requests, 'request', side_effect=poller.requests.ConnectionError('down')):
-            poller.flush_pending(make_server())
+            poller.flush_pending([make_server()])
         self.assertTrue((self.jobs / 'j8' / poller.PENDING_NAME).is_file())
 
 

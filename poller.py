@@ -22,8 +22,11 @@ connection), the runner waits and tries again instead of failing:
 
 The bots, their stores.json, Chrome profiles and VPN settings are never changed here.
 
-A one-click laptop (ONE_CLICK=1 in ingest.env, written by setup) runs one account: its store settings come from
-STORES_FILE (with the SoftEther connection, IP and Chrome profile chosen in setup), the bots open Chrome themselves, and the runner updates itself between jobs (laptop_update.py).
+A one-click laptop (ONE_CLICK=1 in ingest.env, written by setup) runs one or more accounts. Each account has its own
+token (TOKEN_<account>) and its own settings file (stores-<account>.json in ROOT, with the SoftEther connection, IP and
+Chrome profile chosen in setup). The accounts take turns, one job at a time, and before each job the Chrome and the IP
+of the account before it are closed (listing_setup.py prepare). The bots open Chrome themselves, and the runner updates
+itself between jobs (laptop_update.py).
 
 Usage:
   python poller.py              # run forever
@@ -52,12 +55,14 @@ LOG_FILE = HERE / 'ingest.log'
 JOBS_DIR = HERE / 'jobs'
 PENDING_NAME = 'pending_report.json'
 RUNNING_NAME = 'running.json'   # the job in work, so a restart can finish it
+WORKING_NAME = 'working.txt'    # one-click laptop: from the moment a job is taken until its result is sent
 STATUS_NAME = 'status.json'     # written by the bot: how far it is and what it waits for
 SIGN_IN_NAME = 'signing-in.txt' # listing_setup.py touches it while a person signs in
 
 UPDATE_EXIT = 75                # start.bat gets the newest version and starts again
 ALREADY_RUNNING = 76
 UPDATE_CHECK_SECONDS = 60
+REFUSED_SECONDS = 600           # an account that was moved to another laptop: ask again this seldom
 
 DEFAULT_POLL_INTERVAL = 20      # seconds between next-job polls when idle
 DEFAULT_CANCEL_CHECK_EVERY = 5  # seconds between GET /jobs/<id>/ probes
@@ -173,7 +178,12 @@ def _delay(attempt: int) -> float:
 
 
 class Server:
-    def __init__(self, base_url: str, token: str, *, timeout: int, verify: bool):
+    """The app, for one token. A one-click laptop has one for each ``account``, with that account's settings file."""
+
+    def __init__(self, base_url: str, token: str, *, timeout: int, verify: bool, account: str = '', stores_file: Path | None = None):
+        self.account = account
+        self.stores_file = stores_file
+        self.refused_until = 0.0
         self.base = _normalize_api_url(base_url).rstrip('/') + '/'
         self.token = token
         self.timeout = timeout
@@ -245,15 +255,34 @@ class Server:
         self.outage_since = None
         self.outage_logged = False
 
+    def _refuse(self) -> None:
+        if not self.refused_until:
+            log(f'{self.account} no longer runs on this laptop: a newer setup file was made for it, or it was removed on '
+                'the Auto Bot page.')
+        self.refused_until = time.time() + REFUSED_SECONDS
+
+    def refused(self) -> bool:
+        return time.time() < self.refused_until
+
+    def check_token(self) -> None:
+        """Does this account still run here? Only a clear no counts, not a server that is down."""
+        try:
+            resp = self._get(_endpoint(self.base, 'listing-bot/package/version/'), what=f'{self.account} check')
+        except Exception:
+            return
+        if resp.status_code in (401, 403):
+            self._refuse()
+
     # -- endpoints --------------------------------------------------------------- #
 
     def poll_next_job(
-        self, vendor: str, stores: list[str] | None = None, version: str = '', shops: str = '',
+        self, vendor: str, stores: list[str] | None = None, version: str = '', shops: str = '', accounts: str = '',
     ) -> dict[str, Any] | None:
         """A job dict, or None. Never raises, so a server outage never stops the runner.
 
         ``stores`` are the stores this laptop can run; the server only hands out jobs for them.
-        ``shops`` are the marketplaces a one-click laptop is signed in to, for the page.
+        ``shops`` are the marketplaces this account is signed in to on a one-click laptop, and ``accounts`` all accounts
+        of a laptop that has several, both for the page.
         """
         try:
             params = {'stores': ','.join(stores)} if stores is not None else {}
@@ -261,6 +290,8 @@ class Server:
                 params['version'] = version
             if shops:
                 params['shops'] = shops
+            if accounts:
+                params['accounts'] = accounts
             resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'), what=f'{vendor} poll', params=params or None)
         except ServerUnavailable as exc:
             self._outage(str(exc))
@@ -269,6 +300,10 @@ class Server:
             log(f'{vendor} poll error: {exc}')
             return None
         self._reachable()
+        if self.account and resp.status_code in (401, 403):
+            self._refuse()
+            return None
+        self.refused_until = 0.0
         if resp.status_code in (301, 302, 303, 307, 308):
             log(f'{vendor} poll redirect -> {resp.headers.get("Location", "")!r}. Use https:// in INGEST_BASE_URL.')
             return None
@@ -409,7 +444,7 @@ def report(
     entry: dict[str, Any] = {
         'vendor': vendor, 'job_id': job_id, 'status': status, 'note': note,
         'exit_code': exit_code, 'upload': upload, 'uploaded': False,
-        'done': str(done) if done else '', 'remaining': str(remaining) if remaining else '',
+        'done': str(done) if done else '', 'remaining': str(remaining) if remaining else '', 'account': server.account,
     }
     try:
         _deliver(server, entry, attempts=attempts)
@@ -421,7 +456,14 @@ def report(
         log(f'  server still unavailable ({exc}). Results kept in {job_dir} and will be sent when it is back.')
 
 
-def flush_pending(server: Server) -> bool:
+def owner(servers: list[Server], entry: dict[str, Any]) -> Server:
+    """The account a kept job belongs to. Without a name it is from before this laptop had several (stores.json)."""
+    name = entry.get('account')
+    return next((s for s in servers if (s.account == name if name else s.stores_file and s.stores_file.name == 'stores.json')),
+                servers[0])
+
+
+def flush_pending(servers: list[Server]) -> bool:
     """Send results that were kept while the server was down. One quiet try each; failures wait for the next loop.
 
     False while the server is still down: no new job is asked for before the last one's result is there.
@@ -435,7 +477,7 @@ def flush_pending(server: Server) -> bool:
             log(f'Unreadable saved result {pending}: {exc}')
             continue
         try:
-            _deliver(server, entry, attempts=1)
+            _deliver(owner(servers, entry), entry, attempts=1)
         except ServerUnavailable:
             _save_pending(entry)  # keeps "uploaded" so the files are not sent twice
             return False  # server still down; try again on the next loop
@@ -461,8 +503,51 @@ def _bot_python(bot_dir: Path, configured: str) -> str:
     return str(venv) if venv.is_file() else sys.executable
 
 
+def account_files(root: Path) -> dict[str, Path]:
+    """One-click laptop: {account: its settings file}. A laptop set up when it could only have one has it in stores.json."""
+    found: dict[str, Path] = {}
+    for path in sorted(Path(root).glob('stores*.json')):
+        try:
+            names = list(json.loads(path.read_text(encoding='utf-8')).get('stores') or {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        if names:
+            found.setdefault(names[0], path)
+    return found
+
+
+def account_tokens(cfg: dict[str, str], files: dict[str, Path]) -> dict[str, str]:
+    """{account: token} from ingest.env. A laptop set up when it could only have one account has just INGEST_TOKEN."""
+    tokens = {key[len('TOKEN_'):]: value for key, value in cfg.items() if key.startswith('TOKEN_') and value}
+    if not tokens and files and cfg.get('INGEST_TOKEN'):
+        tokens = {next(iter(files)): cfg['INGEST_TOKEN']}
+    return tokens
+
+
+def use(server: Server) -> None:
+    """The bots and the functions below read the settings of this account from now on."""
+    if server.stores_file:
+        os.environ['LISTING_BOT_STORES'] = str(server.stores_file)
+
+
+def make_ready(account: str) -> str:
+    """Several accounts on this laptop: close the Chrome and the IP of the other ones (listing_setup.py prepare).
+    '' when the job can start, else why not."""
+    try:
+        out = subprocess.run([sys.executable, '-u', str(HERE / 'listing_setup.py'), 'prepare'], cwd=str(HERE), capture_output=True,
+                             text=True, errors='replace', timeout=300, env={**os.environ, 'SPH_ACCOUNT': account})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f'The laptop could not be made ready for {account}: {exc}'
+    for line in out.stdout.splitlines():
+        if line.startswith('RESULT '):
+            answer = json.loads(line[len('RESULT '):])
+            return '' if answer.get('ok') else str(answer.get('why') or 'The laptop is not ready.')
+        log(f'  {line}')
+    return f'The laptop could not be made ready for {account}: {out.stderr.strip()[-300:]}'
+
+
 def _stores_file(bot_dir: Path) -> Path:
-    """The bot's stores.json, or on a one-click laptop the one file that setup wrote for both bots."""
+    """The bot's stores.json, or on a one-click laptop the file that setup wrote for this account (see ``use``)."""
     return Path(os.environ.get('LISTING_BOT_STORES') or bot_dir / 'stores.json')
 
 
@@ -518,10 +603,10 @@ def signed_in_vendors(vendors: list[str]) -> list[str]:
     return [vendor for vendor in vendors if vendor in [str(shop).lower() for shop in shops]] or vendors
 
 
-def ask_for_missing_shop() -> None:
+def ask_for_missing_shop(accounts: list[str]) -> None:
     """A question in its own program, before the first job: sign in to the marketplace that is not signed in yet?"""
     try:
-        subprocess.run([sys.executable, '-u', str(HERE / 'listing_setup.py'), 'ask-missing', str(os.getppid())], cwd=str(HERE))
+        subprocess.run([sys.executable, '-u', str(HERE / 'listing_setup.py'), 'ask-missing', str(os.getppid()), *accounts], cwd=str(HERE))
     except OSError as exc:
         log(f'Could not ask for the sign-in: {exc}')
 
@@ -567,9 +652,11 @@ def _is_running(pid: int, script: str) -> bool:
     return script.lower() in (out or '').lower()
 
 
-def recover(server: Server, bot_dirs: dict[str, Path]) -> None:
+def recover(servers: list[Server], bot_dirs: dict[str, Path]) -> None:
     """The runner was closed or the laptop restarted during a job: stop what is left of that bot run and send the rows
     it had finished, so the page has them and the store is free again."""
+    for path in JOBS_DIR.glob(f'*/{WORKING_NAME}') if JOBS_DIR.is_dir() else []:
+        path.unlink(missing_ok=True)
     for path in sorted(JOBS_DIR.glob(f'*/{RUNNING_NAME}')) if JOBS_DIR.is_dir() else []:
         try:
             entry = json.loads(path.read_text(encoding='utf-8'))
@@ -585,7 +672,7 @@ def recover(server: Server, bot_dirs: dict[str, Path]) -> None:
             path.unlink(missing_ok=True)
             continue
         log(f'Job {entry["job_id"]} was cut off by a restart. Sending the rows it had finished.')
-        report(server, entry['vendor'], entry['job_id'], 'done' if (done or remaining) else 'failed',
+        report(owner(servers, entry), entry['vendor'], entry['job_id'], 'done' if (done or remaining) else 'failed',
                'The laptop restarted during this job. The row it was working on can be done or half done: check it in '
                'the shop before you send the remaining file.', done=done, remaining=remaining, upload=True)
         path.unlink(missing_ok=True)
@@ -671,7 +758,22 @@ def _watch(
             raise BotCancelled
 
 
-def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], cfg: dict[str, str]) -> None:
+def handle_job(
+    job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], cfg: dict[str, str], several: bool = False,
+) -> None:
+    """``several``: this laptop has more than one account. The file says that a job is in work, so nobody chooses
+    another IP in the setup window meanwhile."""
+    working = JOBS_DIR / job['job_id'] / WORKING_NAME
+    if cfg.get('ONE_CLICK') == '1':
+        working.parent.mkdir(parents=True, exist_ok=True)
+        working.touch()
+    try:
+        run_job(job, server, bot_dirs, cfg, several)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def run_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], cfg: dict[str, str], several: bool) -> None:
     vendor = job['vendor']
     job_id = job['job_id']
     job_type = job.get('job_type') or ''
@@ -703,6 +805,13 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
         report(server, vendor, job_id, 'failed', f'Could not download the Excel: {exc}')
         return
 
+    if several:
+        problem = make_ready(server.account)
+        if problem:
+            log(f'  the job did not start: {problem}')
+            report(server, vendor, job_id, 'failed', f'The job did not start, so nothing was changed in the shop. {problem} Send the file again after that.')
+            return
+
     # Arguments stay separate list items: paths contain spaces.
     args = [_bot_python(bot_dir, cfg.get('POLLER_PYTHON', '')), str(script), str(excel)]
     if store:
@@ -727,7 +836,7 @@ def handle_job(job: dict[str, Any], server: Server, bot_dirs: dict[str, Path], c
         )
     running = excel.parent / RUNNING_NAME
     running.write_text(json.dumps({'vendor': vendor, 'job_id': job_id, 'job_type': job_type, 'pid': proc.pid,
-                                   'started': started}), encoding='utf-8')
+                                   'started': started, 'account': server.account}), encoding='utf-8')
     try:
         _watch(proc, server, vendor, job_id, port, cancel_every, status_path)
     except KeyboardInterrupt:
@@ -802,15 +911,20 @@ def main() -> int:
     one_click = cfg.get('ONE_CLICK') == '1'
     root = Path(cfg.get('ROOT') or HERE)
     if one_click:
-        os.environ['LISTING_BOT_STORES'] = cfg.get('STORES_FILE', '')
         os.environ['LISTING_BOT_DATA'] = str(root / 'data')
         if not only_one(root):
             log('The listing bot already runs on this laptop. This window closes.')
             return ALREADY_RUNNING
         import laptop_update
     base = cfg.get('INGEST_BASE_URL', '')
-    token = cfg.get('INGEST_TOKEN', '')
-    if not base or not token:
+    files = account_files(root) if one_click else {}
+    # A laptop set up by hand has one token for all its stores, so one entry without a name.
+    tokens = account_tokens(cfg, files) if one_click else {'': cfg.get('INGEST_TOKEN', '')}
+    accounts = sorted(name for name, token in tokens.items() if token and (name in files or not one_click))
+    if one_click and not accounts:
+        log('The settings of this laptop are missing. Double-click the setup file of an account again (Auto Bot, Laptops).')
+        return 2
+    if not base or not accounts:
         log(f'Set INGEST_BASE_URL and INGEST_TOKEN in {ENV_FILE}')
         return 2
     bot_dirs = {
@@ -822,18 +936,25 @@ def main() -> int:
     if not vendors:
         log('Set REVERB_BOT_DIR and/or ETSY_BOT_DIR in ingest.env')
         return 2
-    server = Server(
-        base, token,
+    servers = [Server(
+        base, tokens[name],
         timeout=int(cfg.get('INGEST_TIMEOUT') or DEFAULT_TIMEOUT),
         verify=(cfg.get('INGEST_VERIFY_SSL', '1') != '0'),
-    )
+        account=name, stores_file=files.get(name),
+    ) for name in accounts]
+    several = len(files) > 1
+    use(servers[0])
     interval = args.interval or int(cfg.get('POLLER_INTERVAL') or DEFAULT_POLL_INTERVAL)
     version = laptop_update.current_version() if one_click else ''
-    log(f'Listing Runner started. Polling {", ".join(vendors)} every {interval}s at {server.base}'
-        + (f'. Bot version {version}' if version else ''))
-    recover(server, bot_dirs)
-    if one_click:
-        ask_for_missing_shop()
+    log(f'Listing Runner started. Polling {", ".join(vendors)} every {interval}s at {servers[0].base}'
+        + (f'. Accounts: {", ".join(accounts)}' if several else '') + (f'. Bot version {version}' if version else ''))
+    recover(servers, bot_dirs)
+    if several:
+        for server in servers:
+            server.check_token()
+    here = [server.account for server in servers if not server.refused()]
+    if one_click and here:
+        ask_for_missing_shop(here)
     next_update = time.time() + UPDATE_CHECK_SECONDS
 
     while True:
@@ -843,22 +964,32 @@ def main() -> int:
                 log('A new bot version is ready. Restarting with it.')
                 return UPDATE_EXIT
         # Results kept during an earlier outage go first.
-        if not flush_pending(server) or (one_click and signing_in(root)):
+        if not flush_pending(servers) or (one_click and signing_in(root)):
             if args.once:
                 return 0
             time.sleep(interval)
             continue
-        # One job at a time: both bots share Chrome debug port and profiles.
+        # One job at a time: the bots share the Chrome debug port, and a laptop has one IP.
         job = None
-        active = signed_in_vendors(vendors) if one_click else vendors
-        for vendor in active:
-            job = server.poll_next_job(vendor, runnable_stores(bot_dirs[vendor]), version, ','.join(active) if one_click else '')
+        here = [server.account for server in servers if not server.refused()]
+        for server in servers:
+            if server.refused():
+                continue
+            use(server)
+            active = signed_in_vendors(vendors) if one_click else vendors
+            for vendor in active:
+                job = server.poll_next_job(
+                    vendor, runnable_stores(bot_dirs[vendor]), version, ','.join(active) if one_click else '',
+                    ','.join(sorted(here)) if len(here) > 1 else '')
+                if job or server.refused():
+                    break
             if job:
                 job.setdefault('vendor', vendor)
                 break
         if job:
+            servers = [other for other in servers if other is not server] + [server]    # the accounts take turns
             try:
-                handle_job(job, server, bot_dirs, cfg)
+                handle_job(job, server, bot_dirs, cfg, several)
             except KeyboardInterrupt:
                 raise
             except Exception as exc:

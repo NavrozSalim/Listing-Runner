@@ -44,13 +44,14 @@ class ConfigureTests(unittest.TestCase):
         cfg = poller.load_env(root / 'app' / 'runner' / 'ingest.env')
         self.assertEqual((cfg['INGEST_BASE_URL'], cfg['INGEST_TOKEN'], cfg['ONE_CLICK']), ('https://app.test/api/v1/ingest/', 'tok', '1'))
         self.assertEqual(laptop_update.config(root / 'app')['INGEST_TOKEN'], 'tok')
-        with mock.patch.dict(os.environ, {'LISTING_BOT_STORES': cfg['STORES_FILE']}):
+        self.assertEqual(poller.account_tokens(cfg, poller.account_files(root)), {'AMH': 'tok'})
+        with mock.patch.dict(os.environ, {'LISTING_BOT_STORES': str(listing_setup.stores_path(root, 'AMH'))}):
             self.assertEqual(poller.runnable_stores(Path(cfg['REVERB_BOT_DIR'])), ['AMH'])
             self.assertEqual(poller._debug_port(Path(cfg['ETSY_BOT_DIR'])), listing_setup.PORT)
             self.assertIn('not in this laptop', poller.store_problem(Path(cfg['ETSY_BOT_DIR']), 'IQ'))
         self.assertTrue((root / 'chrome' / 'AMH').is_dir())
 
-    def test_setup_again_keeps_the_ip_and_profile_of_the_same_account_only(self):
+    def test_setup_again_keeps_the_ip_and_profile_and_another_account_is_added(self):
         root = folder(self)
         (root / 'app' / 'runner').mkdir(parents=True)
         env = {'SPH_SERVER': 'https://app.test', 'SPH_TOKEN': 'tok', 'SPH_ACCOUNT': 'AMH'}
@@ -59,9 +60,35 @@ class ConfigureTests(unittest.TestCase):
             listing_setup.save({'SPH_VPN': 'AMH', 'SPH_IP': '1.1.1.1', 'SPH_CHROME': 'C:/x', 'SPH_PROFILE': 'Profile 3'}, root)
             listing_setup.configure({**env, 'SPH_TOKEN': 'new'}, root)
             self.assertEqual(listing_setup.read_stores(root)['stores'], {'AMH': {'chrome_profile': 'Profile 3', 'vpn': 'AMH', 'ip': '1.1.1.1'}})
-            listing_setup.configure({**env, 'SPH_ACCOUNT': 'IQ'}, root)
-        cfg = listing_setup.read_stores(root)
+            before = listing_setup.read_stores(root, 'AMH')
+            listing_setup.configure({**env, 'SPH_ACCOUNT': 'IQ', 'SPH_TOKEN': 'iq'}, root)
+        cfg = listing_setup.read_stores(root, 'IQ')
         self.assertEqual((cfg['stores'], cfg['chrome_user_data_dir']), ({'IQ': {'chrome_profile': 'Default'}}, str(root / 'chrome' / 'IQ')))
+        self.assertEqual(listing_setup.read_stores(root, 'AMH'), before)
+        settings = poller.load_env(root / 'app' / 'runner' / 'ingest.env')
+        self.assertEqual(poller.account_tokens(settings, {}), {'AMH': 'new', 'IQ': 'iq'})
+        self.assertEqual((settings['INGEST_TOKEN'], settings['RUNNER_NAME']), ('iq', 'AMH, IQ laptop'))
+
+    def test_a_laptop_from_before_gets_a_second_account(self):
+        """MMS was set up when a laptop could only have one: stores.json and one token. AMH is added, MMS stays."""
+        root = folder(self)
+        (root / 'app' / 'runner').mkdir(parents=True)
+        old = {'own_chrome': True, 'debug_port': 9333, 'chrome_user_data_dir': 'C:/x', 'shops': ['Reverb'],
+               'stores': {'MMS': {'chrome_profile': 'Default', 'vpn': 'MMS', 'ip': '1.1.1.1'}}}
+        (root / 'stores.json').write_text(json.dumps(old))
+        settings = root / 'app' / 'runner' / 'ingest.env'
+        settings.write_text(f'INGEST_BASE_URL=https://app.test/api/v1/ingest/\nINGEST_TOKEN=mms\nONE_CLICK=1\nSTORES_FILE={root}\\stores.json\n')
+        files = poller.account_files(root)
+        self.assertEqual(poller.account_tokens(poller.load_env(settings), files), {'MMS': 'mms'})     # it works on as it is
+        with mock.patch('builtins.print'), mock.patch.dict(os.environ, {'SPH_ACCOUNT': 'AMH'}):
+            listing_setup.configure({'SPH_SERVER': 'https://app.test', 'SPH_TOKEN': 'amh', 'SPH_ACCOUNT': 'AMH'}, root)
+            self.assertEqual(listing_setup.this_account(root), 'AMH')
+            listing_setup.save({'SPH_VPN': 'AMH', 'SPH_IP': '2.2.2.2'}, root)
+            listing_setup.set_shops(root, ['Etsy'])
+        self.assertEqual(json.loads((root / 'stores.json').read_text()), old)
+        self.assertEqual(poller.account_tokens(poller.load_env(settings), {}), {'AMH': 'amh', 'MMS': 'mms'})
+        self.assertEqual({name: path.name for name, path in poller.account_files(root).items()}, {'AMH': 'stores-AMH.json', 'MMS': 'stores.json'})
+        self.assertEqual((listing_setup.active_shops(root, 'MMS'), listing_setup.active_shops(root, 'AMH')), (['Reverb'], ['Etsy']))
 
 
 class ConnectionTests(unittest.TestCase):
@@ -97,7 +124,8 @@ class ConnectionTests(unittest.TestCase):
 
     def test_connects_the_chosen_one_only_and_waits_for_its_ip(self):
         found = [{'name': 'AMH', 'on': False}, {'name': 'IQ', 'on': True}]
-        result, off = self.connect('AMH', found, ['2.2.2.2', '2.2.2.2', '', '9.9.9.9'])
+        # IQ's IP, still IQ's, no internet, the laptop's own IP twice, and only then the IP of AMH
+        result, off = self.connect('AMH', found, ['2.2.2.2', '2.2.2.2', '', '5.5.5.5', '5.5.5.5', '9.9.9.9'])
         self.assertEqual((result, off), ({'ok': True, 'ip': '9.9.9.9', 'why': ''}, [['AccountDisconnect', 'IQ']]))
 
     def test_an_ip_that_does_not_change_is_told(self):
@@ -158,6 +186,10 @@ class ProfileTests(unittest.TestCase):
         listing_setup.save({'SPH_CHROME': str(self.old), 'SPH_PROFILE': 'Profile 9'}, self.root)
         self.assertEqual((self.old / 'Local State').read_text(), before)     # the older bot's Chrome is left as it is
 
+    def test_the_sign_in_of_another_account_cannot_be_chosen(self):
+        listing_setup.write_stores(self.root, {'chrome_user_data_dir': str(self.old), 'stores': {'IQ': {'chrome_profile': 'Profile 10'}}})
+        self.assertEqual([r['name'] for r in self.list()], ['AMH', 'amh'])
+
     def test_the_last_choice_is_shown_again(self):
         listing_setup.save({'SPH_CHROME': str(self.old), 'SPH_PROFILE': 'Profile 10'}, self.root)
         self.assertEqual([r['name'] for r in self.list() if r['chosen']], ['IQ'])
@@ -168,7 +200,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_the_runner_uses_the_chosen_ip(self):
         found = [{'name': 'AMH'}, {'name': 'IQ'}]
-        with mock.patch.dict(os.environ, {'LISTING_BOT_STORES': str(self.root / 'stores.json')}):
+        with mock.patch.dict(os.environ, {'LISTING_BOT_STORES': str(self.root / 'stores-AMH.json')}):
             self.assertEqual(poller._ip_options(self.root, 'AMH'), ['--no-vpn', '--skip-ip-check'])
             listing_setup.save({'SPH_VPN': 'AMH', 'SPH_IP': '9.9.9.9'}, self.root, found, 'C:/v/vpncmd.exe')
             self.assertEqual(poller._ip_options(self.root, 'amh'), [])
@@ -185,7 +217,7 @@ class SignInTests(unittest.TestCase):
         root, says, opened = folder(self), [], []
         own = root / 'chrome' / 'AMH'
         own.mkdir(parents=True)
-        listing_setup.write_stores(root, {'stores': {'AMH': {}}, **({'shops': before} if before else {})})
+        listing_setup.write_stores(root, {'debug_port': 9333, 'stores': {'AMH': entry or {}}, **({'shops': before} if before else {})})
         steps = iter(looks)
         state = {'tabs': []}
 
@@ -194,7 +226,7 @@ class SignInTests(unittest.TestCase):
             return [{'type': 'page', 'url': t} if isinstance(t, str) else t for t in state['tabs']]
 
         bot = SimpleNamespace(
-            _load_config=lambda: {'debug_port': 9333, 'stores': {'AMH': entry or {}}}, chrome_tabs=tabs, read_ip=lambda: ip,
+            chrome_tabs=tabs, read_ip=lambda: ip,
             resolve_paths=lambda cfg: (Path('chrome.exe'), own, None), close_bot_chrome=mock.Mock())
         clock = [0.0]
         with mock.patch.object(listing_setup.subprocess, 'Popen', side_effect=opened.append), \
@@ -267,6 +299,8 @@ class SignInTests(unittest.TestCase):
         with mock.patch.object(poller, 'JOBS_DIR', root / 'jobs'):
             with mock.patch.object(poller, 'only_one', return_value=False):
                 self.assertEqual(listing_setup.sign_in(root, None, lambda _t: None), 5)
+                (root / 'jobs' / 'j1' / poller.RUNNING_NAME).rename(root / 'jobs' / 'j1' / poller.WORKING_NAME)
+                self.assertTrue(listing_setup.bot_is_working(root))     # a job that is being made ready counts too
             self.assertFalse(listing_setup.bot_is_working(root))   # only left over from a restart
             self.assertTrue(poller.only_one(root))                 # and the lock is free again
             poller._lock.close()
@@ -290,9 +324,10 @@ class AskMissingTests(unittest.TestCase):
         self.root = folder(self)
         self.write(shops=['Reverb'])
         self.asked, self.opened, self.says = [], [], []
+        patched(self, mock.patch.dict(os.environ))     # it sets SPH_ACCOUNT
 
-    def write(self, entry=None, **more):
-        listing_setup.write_stores(self.root, {'chrome_user_data_dir': str(self.root / 'chrome'), 'stores': {'AMH': entry or {}}, **more})
+    def write(self, entry=None, account='AMH', **more):
+        listing_setup.write_stores(self.root, {'chrome_user_data_dir': str(self.root / 'chrome'), 'stores': {account: entry or {}}, **more})
 
     def start(self, window='1', answer=True, connected=None):
         def ask(text, _title):
@@ -311,6 +346,17 @@ class AskMissingTests(unittest.TestCase):
         self.start()
         self.assertIn('Do you want to sign in to Etsy now?', self.asked[0])
         self.assertEqual(self.opened, [(['Etsy'], ['Reverb'])])
+
+    def test_several_accounts_are_asked_in_one_window_first(self):
+        self.write(account='MMS', shops=['Etsy'])
+        self.write(account='ZAK', shops=['Reverb', 'Etsy'])
+        self.start(answer=False)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn('AMH: Etsy\nMMS: Reverb\n', self.asked[0])
+        self.assertEqual(self.opened, [])
+        self.start(window='2', connected={'ok': True, 'ip': '', 'why': ''})
+        self.assertEqual(len(self.asked), 4)
+        self.assertEqual(self.opened, [(['Etsy'], ['Reverb']), (['Reverb'], ['Etsy'])])
 
     def test_no_starts_the_bot_and_asks_at_the_next_start_only(self):
         self.start(answer=False)
@@ -365,6 +411,51 @@ class AskMissingTests(unittest.TestCase):
         self.assertFalse(listing_setup.popup('t', 't', 30, mock.Mock(side_effect=subprocess.TimeoutExpired('x', 1))))
 
 
+class PrepareTests(unittest.TestCase):
+    """Before each job on a laptop with several accounts. Chrome and SoftEther are fakes."""
+
+    def setUp(self):
+        self.root, self.steps = folder(self), []
+        listing_setup.write_stores(self.root, {'debug_port': 9333, 'stores': {'MMS': {'vpn': 'MMS', 'ip': '1.1.1.1'}}})
+        listing_setup.write_stores(self.root, {'debug_port': 9333, 'stores': {'AMH': {'vpn': 'AMH', 'ip': '2.2.2.2'}}})
+        listing_setup.write_stores(self.root, {'debug_port': 9333, 'stores': {'ZAK': {'chrome_profile': 'Default'}}})
+
+    def prepare(self, account, on=(), ips=(), chrome_stays=False):
+        steps, last, clock = iter(ips), [''], [0.0]
+
+        def read_ip():
+            last[0] = next(steps, last[0])
+            return last[0]
+
+        bot = SimpleNamespace(
+            close_bot_chrome=lambda port: self.steps.append(f'close {port}'), chrome_tabs=lambda port: ['tab'] if chrome_stays else [],
+            run_vpncmd=lambda _cmd, args, timeout: self.steps.append(' '.join(args)), read_ip=read_ip)
+        found = [{'name': name, 'on': name in on} for name in ('MMS', 'AMH', 'other')]
+        with mock.patch.object(listing_setup.time, 'time', lambda: clock[0]), \
+                mock.patch.object(listing_setup.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
+            return listing_setup.prepare(account, self.root, bot, 'vpncmd', found, lambda _t: None)
+
+    def test_chrome_is_closed_before_the_ip_of_the_other_account_goes_off(self):
+        self.assertTrue(self.prepare('AMH', on=['MMS', 'other'])['ok'])
+        self.assertEqual(self.steps, ['close 9333', 'AccountDisconnect MMS', 'AccountDisconnect other'])
+
+    def test_its_own_connection_stays_on(self):
+        self.assertTrue(self.prepare('AMH', on=['AMH'])['ok'])
+        self.assertEqual(self.steps, ['close 9333'])
+
+    def test_no_job_with_a_chrome_that_does_not_close(self):
+        result = self.prepare('AMH', on=['MMS'], chrome_stays=True)
+        self.assertEqual((result['ok'], self.steps), (False, ['close 9333']))       # and the IP stays, a shop is open
+        self.assertIn('Close it on the laptop', result['why'])
+
+    def test_an_account_on_the_laptops_own_internet_never_uses_the_ip_of_another(self):
+        self.assertTrue(self.prepare('ZAK', on=['MMS'], ips=['1.1.1.1', '1.1.1.1', '5.5.5.5'])['ok'])
+        self.assertIn('AccountDisconnect MMS', self.steps)
+        result = self.prepare('ZAK', on=['MMS'], ips=['1.1.1.1'])
+        self.assertFalse(result['ok'])
+        self.assertIn('still has the IP 1.1.1.1 of MMS', result['why'])
+
+
 class UpdateTests(unittest.TestCase):
     FILES = {'version.txt': 'v2', 'runner/poller.py': 'x = 2', 'runner/requirements-laptop.txt': 'selenium',
              'reverb/shared/reverb_edit.py': 'x = 1', 'etsy/etsy_edit.py': 'x = 1', 'runner/ingest.env': 'INGEST_TOKEN=stolen'}
@@ -384,11 +475,19 @@ class UpdateTests(unittest.TestCase):
                     z.writestr(name, text)
         return buf.getvalue()
 
-    def http(self, data=b'', version='v2'):
+    def http(self, data=b'', version='v2', good='tok'):
         def get(url, headers, timeout):
-            assert headers == {'Authorization': 'Bearer tok'}
-            return SimpleNamespace(raise_for_status=lambda: None, content=data, json=lambda: {'version': version})
+            code = 200 if headers == {'Authorization': f'Bearer {good}'} else 401
+            return SimpleNamespace(status_code=code, raise_for_status=mock.Mock(side_effect=None if code == 200 else OSError('401')),
+                                   content=data, json=lambda: {'version': version})
         return SimpleNamespace(get=get)
+
+    def test_updates_go_on_when_one_account_was_moved_to_another_laptop(self):
+        env = self.app / 'runner' / 'ingest.env'
+        env.write_text(env.read_text() + 'TOKEN_AMH=tok\nTOKEN_MMS=second\n')
+        self.assertEqual(laptop_update.newest_version(laptop_update.config(self.app), self.http(good='second')), 'v2')
+        with self.assertRaises(OSError):
+            laptop_update.newest_version(laptop_update.config(self.app), self.http(good='none'))
 
     def update(self, data):
         run, said = mock.Mock(), []
@@ -439,14 +538,36 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(poller, 'report', side_effect=lambda *a, **k: self.reports.append((a[3], a[4], k))),
                 mock.patch.object(poller.subprocess, 'CREATE_NEW_CONSOLE', getattr(subprocess, 'CREATE_NO_WINDOW', 0)))
         self.server = SimpleNamespace(
+            account='AMH', stores_file=stores,
             download=lambda url, dest: (dest.parent.mkdir(parents=True, exist_ok=True), dest.write_bytes(b'x')),
             progress=lambda vendor, job, status: self.sent.append(status) or self.cancel, should_stop=lambda *_: self.cancel)
         self.cancel = False
 
-    def run_job(self, **env):
+    def run_job(self, several=False, **env):
         job = {'vendor': 'reverb', 'job_id': 'j1', 'job_type': 'reverb-stock', 'store_name': 'AMH', 'file_name': 'p.xlsx', 'file_url': 'u'}
         with mock.patch.dict(os.environ, env):
-            poller.handle_job(job, self.server, {'reverb': self.bot}, {'ONE_CLICK': '1', 'CANCEL_CHECK_EVERY': '2'})
+            poller.handle_job(job, self.server, {'reverb': self.bot}, {'ONE_CLICK': '1', 'CANCEL_CHECK_EVERY': '2'}, several)
+
+    def test_several_accounts_a_job_starts_only_on_a_clean_laptop(self):
+        with mock.patch.object(poller, 'make_ready', return_value='Close it on the laptop.') as ready:
+            self.run_job(several=True)
+        self.assertEqual((self.reports[0][0], self.sent), ('failed', []))
+        self.assertIn('nothing was changed in the shop. Close it on the laptop.', self.reports[0][1])
+        self.assertEqual(list(self.root.glob('jobs/*/*.txt')), [])
+        with mock.patch.object(poller, 'make_ready', side_effect=lambda account: self.assertTrue(
+                (self.root / 'jobs' / 'j1' / poller.WORKING_NAME).exists()) or '') as ready:
+            self.run_job(several=True, BOT_SECONDS='0')
+        ready.assert_called_once_with('AMH')
+        self.assertEqual(self.reports[1][0], 'done')
+
+    def test_the_answer_of_prepare(self):
+        answers = (('x\nRESULT {"ok": true, "why": ""}\n', ''), ('RESULT {"ok": false, "why": "Chrome is open."}\n', 'Chrome is open.'))
+        for out, why in answers:
+            with mock.patch.object(poller.subprocess, 'run', return_value=SimpleNamespace(stdout=out, stderr='')) as run:
+                self.assertEqual(poller.make_ready('AMH'), why)
+            self.assertEqual(run.call_args.kwargs['env']['SPH_ACCOUNT'], 'AMH')
+        with mock.patch.object(poller.subprocess, 'run', return_value=SimpleNamespace(stdout='', stderr='Traceback x')):
+            self.assertIn('Traceback x', poller.make_ready('AMH'))
 
     def test_progress_is_sent_once_per_change_and_the_vpn_is_off(self):
         self.run_job(BOT_SECONDS='5')
@@ -475,13 +596,15 @@ class RunnerTests(unittest.TestCase):
         path = self.root / 'jobs' / 'j9' / poller.RUNNING_NAME
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({'vendor': 'reverb', 'job_id': 'j9', 'job_type': 'reverb-stock', 'pid': 4, 'started': time.time() - 60}))
+        (path.parent / poller.WORKING_NAME).touch()
         with mock.patch.object(poller, '_is_running', return_value=False):
-            poller.recover(self.server, {'reverb': self.bot})
+            poller.recover([self.server], {'reverb': self.bot})
+        self.assertFalse((path.parent / poller.WORKING_NAME).exists())
         self.assertEqual(self.reports[0][0], 'done')
         self.assertIn('restarted', self.reports[0][1])
         self.assertFalse(path.exists())
         path.write_text('broken')
-        poller.recover(self.server, {'reverb': self.bot})
+        poller.recover([self.server], {'reverb': self.bot})
         self.assertFalse(path.exists())
 
     def test_jobs_of_signed_in_marketplaces_only(self):
@@ -499,7 +622,57 @@ class RunnerTests(unittest.TestCase):
             poller._lock.close()
             self.assertEqual([call.args[1].split('/')[-3] for call in req.call_args_list], polled)
             self.assertEqual(req.call_args.kwargs['params']['shops'], ','.join(polled))
-            self.assertEqual(run.call_args.args[0][-2:], ['ask-missing', str(os.getppid())])
+            self.assertEqual(run.call_args.args[0][-3:], ['ask-missing', str(os.getppid()), 'AMH'])
+            self.assertNotIn('accounts', req.call_args.kwargs['params'])
+
+    def test_several_accounts_take_turns_each_with_its_own_token(self):
+        """The whole runner with a pretend server: MMS has two jobs, AMH one, and ZAK was moved to another laptop."""
+        (self.root / 'stores.json').unlink()
+        env = self.root / 'ingest.env'
+        for name, shops in (('MMS', ['Reverb']), ('AMH', ['Reverb', 'Etsy']), ('ZAK', ['Reverb'])):
+            (self.root / f'stores-{name}.json').write_text(json.dumps({'stores': {name: {}}, 'own_chrome': True, 'shops': shops}))
+        env.write_text(f'INGEST_BASE_URL=https://a.test/\nINGEST_TOKEN=t-MMS\nTOKEN_MMS=t-MMS\nTOKEN_AMH=t-AMH\nTOKEN_ZAK=t-ZAK\nONE_CLICK=1\n'
+                       f'ROOT={self.root}\nREVERB_BOT_DIR={self.bot}\nETSY_BOT_DIR={self.bot}\n')
+        waiting, asked, done = {'MMS': ['m1', 'm2'], 'AMH': ['a1']}, [], []
+
+        def request(method, url, headers, params=None, **_kw):
+            name = headers['Authorization'][-3:]
+            if name == 'ZAK':
+                asked.append((name, url.split('/')[-3]))
+                return FakeResponse(401)
+            if 'next-job' not in url:
+                return FakeResponse(200, {'version': ''})
+            asked.append((name, url.split('/')[-3], params['stores'], params['shops'], params['accounts']))
+            if url.split('/')[-3] == 'reverb' and waiting[name]:
+                return FakeResponse(200, {'job_id': waiting[name].pop(0), 'store_name': name})
+            return FakeResponse(200, {'job_id': None})
+
+        def handle(job, server, _dirs, _cfg, several):
+            done.append((job['job_id'], server.account, several, Path(os.environ['LISTING_BOT_STORES']).name))
+
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(poller, 'ENV_FILE', env), mock.patch.object(sys, 'argv', ['poller.py']), \
+                mock.patch.object(poller.subprocess, 'run') as run, mock.patch.object(poller.requests, 'request', side_effect=request), \
+                mock.patch.object(poller, 'handle_job', side_effect=handle), mock.patch.object(poller.time, 'sleep', side_effect=Stop), \
+                self.assertRaises(Stop):
+            poller.main()
+        poller._lock.close()
+        self.assertEqual(done, [('a1', 'AMH', True, 'stores-AMH.json'), ('m1', 'MMS', True, 'stores-MMS.json'), ('m2', 'MMS', True, 'stores-MMS.json')])
+        self.assertEqual([one[0] for one in asked].count('ZAK'), 1)             # asked once, not at every poll
+        self.assertEqual(sum('ZAK no longer runs on this laptop' in line for line in self.said), 1)
+        self.assertEqual(run.call_args.args[0][-2:], ['AMH', 'MMS'])            # and no question about it
+        self.assertIn(('MMS', 'reverb', 'MMS', 'reverb', 'AMH,MMS'), asked)
+        self.assertNotIn(('MMS', 'etsy'), [one[:2] for one in asked])
+        self.assertIn(('AMH', 'etsy', 'AMH', 'reverb,etsy', 'AMH,MMS'), asked)
+
+    def test_kept_results_go_to_the_account_they_belong_to(self):
+        old, new = SimpleNamespace(account='MMS', stores_file=Path('stores.json')), SimpleNamespace(account='AMH', stores_file=Path('stores-AMH.json'))
+        self.assertIs(poller.owner([new, old], {'account': 'AMH'}), new)
+        self.assertIs(poller.owner([new, old], {}), old)            # kept before AMH was added
+        by_hand = SimpleNamespace(account='', stores_file=None)
+        self.assertIs(poller.owner([by_hand], {'account': ''}), by_hand)
 
     def test_only_one_runner_and_no_job_while_signing_in(self):
         self.assertFalse(poller.signing_in(self.root))
@@ -590,12 +763,27 @@ class SetupScriptTests(unittest.TestCase):
             Write-Host "new=$new $env:SPH_CHROME"
             function Show-Message($text, $buttons, $icon) { Write-Host $text.Split('.')[0]; return 'No' }
             Write-Host "first=$(Test-OtherAccount)"
-            Set-Content (Join-Path $root 'stores.json') '{"stores": {"AMH": {}}}'
-            Write-Host "same=$(Test-OtherAccount)"
             Set-Content (Join-Path $root 'stores.json') '{"stores": {"IQ": {"vpn": "x"}}}'
-            Write-Host "other=$(Test-OtherAccount)" """)
-        self.assertEqual(lines, ['chosen=1', 'AMH (normal)', 'new=True C:/c Default', 'only one', 'new=True C:/e', 'first=True', 'same=True',
-                                 'This laptop runs the listing jobs of IQ', 'other=False'])
+            Write-Host "other=$(Test-OtherAccount)"
+            function Show-Message($text, $buttons, $icon) { Write-Host ($text -replace '\\s+', ' '); return 'Yes' }
+            Set-Content (Join-Path $root 'stores-MMS.json') '{"stores": {"MMS": {}}}'
+            Set-Content (Join-Path $root 'stores-BAD.json') 'broken'
+            Write-Host "more=$(Test-OtherAccount)"
+            Set-Content (Join-Path $root 'stores-AMH.json') '{"stores": {"AMH": {}}}'
+            Write-Host "same=$(Test-OtherAccount) $(@(Get-Accounts) -join ',')" """)
+        self.assertEqual(lines[:8], ['chosen=1', 'AMH (normal)', 'new=True C:/c Default', 'only one', 'new=True C:/e', 'first=True',
+                                     'This laptop already runs IQ', 'other=False'])
+        self.assertIn('This laptop already runs IQ and MMS. Add AMH to it too? IQ and MMS stay as before.', lines[8])
+        self.assertEqual(lines[9:], ['more=True', 'same=True AMH,IQ,MMS'])
+
+    def test_sign_in_asks_which_account(self):
+        lines = self.powershell("""
+            function Select-One($text, $names, $chosen, $button) { Write-Host "$($names -join ';') chosen=$chosen"; return 1 }
+            function Invoke-Setup($command) { return @([pscustomobject]@{name='AMH';text='AMH   (Reverb)';chosen=$true}) }
+            Set-Account; Write-Host "$account $env:SPH_ACCOUNT"
+            function Invoke-Setup($command) { return @([pscustomobject]@{name='AMH';text='AMH   (Reverb)';chosen=$true}, [pscustomobject]@{name='MMS';text='MMS   (Reverb and Etsy)';chosen=$false}) }
+            Set-Account; Write-Host "$account $env:SPH_ACCOUNT $title" """)
+        self.assertEqual(lines, ['AMH AMH', 'AMH   (Reverb);MMS   (Reverb and Etsy) chosen=0', 'MMS MMS MMS listing laptop setup'])
 
     def test_the_marketplaces_are_asked(self):
         lines = self.powershell("""

@@ -1,7 +1,9 @@
 # One-click setup of a listing laptop. Started by the setup file downloaded from the app (Auto Bot, Laptops), which has
 # already put the bots in %USERPROFILE%\SellerPilotListingBot\app and given SPH_SERVER, SPH_TOKEN and SPH_ACCOUNT.
-# Running it again is safe: it keeps what is already there and carries on.
-# With -SignInOnly (the desktop icon "Listing bot sign in") it only asks the IP and the profile, and opens the shops.
+# Running it again is safe: it keeps what is already there and carries on. Running the file of another account adds that
+# account to this laptop; the ones that are there stay.
+# With -SignInOnly (the desktop icon "Listing bot sign in") it only asks the account, the marketplaces, the IP and the
+# profile, and opens the shops.
 param([switch]$SignInOnly)
 $account = $env:SPH_ACCOUNT
 $title = "$account listing laptop setup"
@@ -90,7 +92,7 @@ function Set-Connection {
                 "No: stop here. Add the connection in SoftEther VPN Client first, then start this again.") 'YesNo' 'Warning'
             if ($answer -ne 'Yes') { throw 'Stopped: there is no SoftEther connection on this laptop yet.' }
         }
-        $names = @($found | ForEach-Object { "$($_.name)     $($_.server)" + $(if ($_.on) { '     (connected now)' }) })
+        $names = @($found | ForEach-Object { "$($_.name)     $($_.server)" + $(if ($_.on) { '     (connected now)' }) + $(if ($_.used) { "     ($($_.used) uses this one)" }) })
         $names += "No VPN: this laptop's own internet"
         $pick = 0
         if ($found.Count) {
@@ -166,14 +168,32 @@ function Stop-OldRunner {
     }
 }
 
+function Get-Accounts {
+    # The accounts this laptop is set up for: each has its own settings file. Python may not be here yet.
+    $names = foreach ($file in @(Get-ChildItem -LiteralPath $root -Filter 'stores*.json' -File -ErrorAction SilentlyContinue)) {
+        try { @((Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json).stores.PSObject.Properties.Name)[0] } catch { }
+    }
+    return @($names | Where-Object { $_ } | Sort-Object -Unique)
+}
+
 function Test-OtherAccount {
-    # One laptop runs one account. True when it may be set up for this one.
-    $file = Join-Path $root 'stores.json'
-    if (-not (Test-Path -LiteralPath $file)) { return $true }
-    try { $now = @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).stores.PSObject.Properties.Name)[0] } catch { return $true }
-    if (-not $now -or $now -eq $account) { return $true }
-    return (Show-Message ("This laptop runs the listing jobs of $now. One laptop runs one account.`n`n" +
-        "Set it up for $account instead? The jobs of $now then no longer run here.") 'YesNo' 'Warning') -eq 'Yes'
+    # True when this account may be added: it is here already, it is the first one, or the person says yes.
+    $here = @(Get-Accounts)
+    if ($here.Count -eq 0 -or $here -contains $account) { return $true }
+    $names = $here -join ' and '
+    return (Show-Message ("This laptop already runs $names.`n`nAdd $account to it too? $names $(if ($here.Count -gt 1) { 'stay' } else { 'stays' }) as before.`n`n" +
+        "The bot does one job at a time and the accounts take turns. Before each job it connects the IP of that account " +
+        "and opens that account's own Chrome.") 'YesNo' 'Question') -eq 'Yes'
+}
+
+function Set-Account {
+    # Listing bot sign in, on a laptop with several accounts: which one?
+    $found = @(Invoke-Setup 'accounts')
+    if ($found.Count -lt 2) { return }
+    $pick = Select-One "Which account do you want to sign in or change?" @($found | ForEach-Object { $_.text }) (Get-ChosenIndex $found) 'Continue'
+    if ($pick -lt 0) { throw 'Stopped: no account was chosen.' }
+    $script:account = $env:SPH_ACCOUNT = $found[$pick].name
+    $script:title = "$($script:account) listing laptop setup"
 }
 
 function Add-Shortcuts {
@@ -229,6 +249,7 @@ try {
             throw ('The bot is working on a job, so its IP and profile stay as they are. Does it ask you to sign in? Do ' +
                    "that in the bot's Chrome window. If not, start this again when the job is done.")
         }
+        Set-Account
         Set-Shops
         Set-Connection
         $new = Set-Profile
@@ -260,8 +281,10 @@ try {
     Write-Step 9 'Start the bot'
     Start-Process -FilePath $start -WorkingDirectory $root
     if ($result -eq 0) {
-        $only = if ($env:SPH_SHOPS -notmatch ',') { "It runs $($env:SPH_SHOPS) jobs only. When you start the bot, it asks if you want to sign in to the other marketplace.`n`n" }
-        [void](Show-Message ("The $account laptop is ready.`n`n$only" +
+        $only = if ($env:SPH_SHOPS -notmatch ',') { "It runs only the $($env:SPH_SHOPS) jobs of $account. When you start the bot, it asks if you want to sign in to the other marketplace.`n`n" }
+        $here = @(Get-Accounts)
+        $ready = if ($here.Count -gt 1) { "This laptop now runs $($here -join ' and ')." } else { "The $account laptop is ready." }
+        [void](Show-Message ("$ready`n`n$only" +
             "The bot starts by itself with Windows. Keep its window open, and do not let the laptop sleep.`n`n" +
             "Send a small file of 2 or 3 products first and look at them in the shop."))
     } else {

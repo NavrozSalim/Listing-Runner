@@ -4,7 +4,14 @@ Runs the Reverb and Etsy Excel bots for the **Auto Bot** page in SellerPilot Hub
 The server is the master; each laptop runs this one runner.
 
 ## One-click laptop
-One laptop for one account (AMH, WMS, ...), for its Reverb and its Etsy jobs. Nothing to type.
+A laptop for one account (AMH, WMS, ...) or for several, for their Reverb and Etsy jobs. Nothing to type.
+
+**Several accounts on one laptop:** close the "Listing bot" window, then run the setup file of the next account on the same
+laptop and say Yes to "Add AMH to it too?". The accounts that are there stay. Each account has its own marketplaces, IP, Chrome
+and sign-ins (`stores-<account>.json`; the first laptops have `stores.json`). The bot does one job at a time and the
+accounts take turns. Before each job it closes the bot's Chrome and turns off the IP of the other accounts
+(`listing_setup.py prepare`); when that does not work, the job does not start. An account that gets a new setup file for
+another laptop, or that is removed on the page, stops here and the others go on.
 
 1. In the app: Auto Bot, Laptops, **Download setup** next to the account. Double-click the file on that laptop.
    It installs Python, the libraries, Chrome (when missing), this runner and both listing bots in
@@ -25,11 +32,12 @@ How it works:
   says "Needs you", and it goes on by itself after you finished it in that window. It never solves a captcha.
 - Before a job opens a shop, the bot connects the chosen SoftEther connection and checks the IP. On another IP the job
   stops and no shop is opened. The connection stays on after the job, and other SoftEther connections are turned off.
-- Another marketplace, IP or profile later: double-click **Listing bot sign in**. It asks them again, not while a job runs.
-- One laptop runs one account; setup asks before it puts another account in its place. Do not run the old Listing Runner
+- Another marketplace, IP or profile later: double-click **Listing bot sign in**. It asks them again (with several
+  accounts it first asks which one), not while a job runs.
+- Setup asks before it adds an account to a laptop that already runs another one. Do not run the old Listing Runner
   on the same laptop: two bots would change the IP under each other.
 - `laptop_update.py` gets the newest runner and bots from the app (their `main` on GitHub), only between two jobs.
-- Settings: `app\runner\ingest.env` and `stores.json`, written by setup. Outside the `app` folder, so never touched by an
+- Settings: `app\runner\ingest.env` and `stores*.json`, written by setup. Outside the `app` folder, so never touched by an
   update: `chrome` (sign-ins), `data` (which listing belongs to which SKU), `python`.
 - Laptop restarted during a job: the rows that were finished are sent when the bot starts again.
 - A new setup file for the same account stops the laptop that had the account before.
