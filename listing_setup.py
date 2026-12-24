@@ -6,8 +6,10 @@ shops. The windows that ask are in setup/listing.ps1, which calls:
     python listing_setup.py connections   the SoftEther connections of this laptop
     python listing_setup.py connect       connects SPH_VPN (empty: the laptop's own internet) and tells the IP
     python listing_setup.py profiles      the Chrome profiles to choose from
+    python listing_setup.py shops         the marketplaces, and which this laptop works for
     python listing_setup.py save          writes down SPH_VPN, SPH_IP, SPH_CHROME and SPH_PROFILE
-    python listing_setup.py sign-in       opens the shops in that profile until both are signed in
+    python listing_setup.py sign-in       opens the shops of SPH_SHOPS in that profile until they are signed in
+    python listing_setup.py ask-missing   (started by the runner) asks to sign in to a shop that is not signed in yet
 
 A choice is asked for with one line "RESULT <json>". Nothing is typed here for the person.
 """
@@ -27,6 +29,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent          # %USERPROFILE%\SellerPilotListingBot: app (runner, reverb, etsy), chrome, data, python
 PORT = 9333                        # not 9222: a bot set up by hand on the same laptop uses that
 SIGN_IN_MINUTES = 60
+ASK_SECONDS = 30                   # nobody at the laptop: the bot starts without an answer
+ASKED_SIGN_IN_MINUTES = 15
+ASKED_NAME = 'asked.txt'
 HOLD_MINUTES = 20                  # for the person at the IP and profile windows
 IP_CHANGE_SECONDS = 40             # after connecting, until the internet really goes through the connection
 SIGNED_IN_NAME = 'signed-in.txt'   # in the bot's own Chrome folder: a person signed in there
@@ -77,6 +82,62 @@ def write_stores(root, cfg):
 def this_account(root=ROOT):
     """The account this laptop is set up for, or ''."""
     return next(iter(read_stores(root).get('stores') or {}), '')
+
+
+# --- which marketplaces the account has on this laptop -------------------------------------------------
+
+def active_shops(root=ROOT):
+    """The shops this laptop works for ("Reverb", "Etsy"). None: never asked, then both."""
+    cfg = read_stores(root)
+    names = cfg.get('shops')
+    if names is None:   # set up before setup asked this: the shops that were signed in then
+        try:
+            names = (Path(cfg['chrome_user_data_dir']) / SIGNED_IN_NAME).read_text(encoding='utf-8').split(', ')
+        except (OSError, KeyError):
+            return None
+    return [shop for shop in SHOPS if shop in names] or None
+
+
+def set_shops(root, names):
+    write_stores(root, {**read_stores(root), 'shops': [shop for shop in SHOPS if shop in names]})
+
+
+def popup(text, title, seconds=ASK_SECONDS, run=subprocess.run):
+    """A Yes/No window that closes by itself. True only for Yes."""
+    ask = '(New-Object -ComObject WScript.Shell).Popup($env:SPH_ASK, [int]$env:SPH_SECONDS, $env:SPH_TITLE, 4 + 32 + 4096)'
+    try:
+        out = run(['powershell', '-NoProfile', '-Command', ask], capture_output=True, text=True, timeout=seconds + 60,
+                  env={**os.environ, 'SPH_ASK': text, 'SPH_TITLE': title, 'SPH_SECONDS': str(seconds)}).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return (out or '').strip() == '6'
+
+
+def ask_missing(window='', root=ROOT, ask=popup, bot=None, say=print):
+    """The bot starts: does the person want to sign in to the shop that is not signed in here yet? Once per window of
+    the bot (``window``), so not again after an update. Without an answer the bot starts with the shops it has."""
+    root, account, known = Path(root), this_account(root), active_shops(root)
+    missing = [shop for shop in SHOPS if known and shop not in known]
+    asked = root / 'data' / ASKED_NAME
+    last, age = (asked.read_text(encoding='utf-8'), time.time() - asked.stat().st_mtime) if asked.exists() else ('', 0)
+    asked.parent.mkdir(exist_ok=True)
+    asked.write_text(window, encoding='utf-8')
+    if not missing or (window and last == window) or (last == 'setup' and age < 600):    # setup asked it just now
+        return 0
+    shops, have = ' and '.join(missing), ' and '.join(known)
+    say(f'{account} is not signed in to {shops} on this laptop. A window asks if you want to do that now.')
+    if not ask(f'{account} is not signed in to {shops} on this laptop yet.\n\nDo you want to sign in to {shops} now?\n\n'
+               f'No answer in {ASK_SECONDS} seconds: the bot starts with {have} only.', f'{account} listing bot'):
+        say(f'The bot runs {have} jobs only. It asks again when you start it the next time.')
+        return 0
+    bot = bot or reverb_bot(root)
+    entry, vpncmd = read_stores(root)['stores'][account], find_vpncmd()
+    if entry.get('vpn'):    # the shop must see the chosen IP from the first page on
+        result = connect(entry['vpn'], bot, vpncmd, connections(vpncmd), say)
+        if not result['ok']:
+            say(f"{result['why']} So {shops} was not opened. The bot starts with {have} only.")
+            return 0
+    return sign_in(root, bot, say, missing, keep=known, minutes=ASKED_SIGN_IN_MINUTES)
 
 
 # --- which IP: a connection of the SoftEther VPN Client ----------------------------------------------
@@ -196,10 +257,13 @@ def save(env=os.environ, root=ROOT, found=(), vpncmd=None):
     cfg, account = read_stores(root), this_account(root)
     vpn = str(env.get('SPH_VPN') or '')
     entry = {'chrome_profile': env.get('SPH_PROFILE') or 'Default'}
+    was = (cfg.get('chrome_user_data_dir'), ((cfg.get('stores') or {}).get(account) or {}).get('chrome_profile'))
     if vpn:
         entry.update(vpn=vpn, ip=str(env.get('SPH_IP') or ''))
     cfg.update(chrome_user_data_dir=env.get('SPH_CHROME') or str(Path(root) / 'chrome' / account), stores={account: entry},
                vpncmd_path=str(vpncmd or ''), other_vpns=[row['name'] for row in found if row['name'] != vpn] if vpn else [])
+    if was != (cfg['chrome_user_data_dir'], entry['chrome_profile']):
+        cfg.pop('shops', None)      # another Chrome profile: what was signed in before does not count
     write_stores(root, cfg)
     own = Path(root) / 'chrome' / account
     if Path(cfg['chrome_user_data_dir']) == own:
@@ -251,8 +315,10 @@ def shop_state(tabs, shop):
     return 'other' if urls else ''
 
 
-def sign_in(root=ROOT, bot=None, say=print):
-    """0: signed in to both shops. 3: to one of them. 4: to none. 5: the bot is working on a job. 6: not the chosen IP."""
+def sign_in(root=ROOT, bot=None, say=print, shops=None, keep=None, minutes=SIGN_IN_MINUTES):
+    """Open these shops until a person is signed in. The laptop then works for those, and for the shops in ``keep``.
+
+    0: signed in to all of them. 3: to one of them. 4: to none. 5: the bot is working on a job. 6: not the chosen IP."""
     root = Path(root)
     if bot_is_working(root):
         say('The bot is working on a job right now, with its own Chrome window open.')
@@ -263,6 +329,11 @@ def sign_in(root=ROOT, bot=None, say=print):
     chrome, folder, _ = bot.resolve_paths(cfg)
     port, account = int(cfg['debug_port']), next(iter(cfg['stores']))
     entry, marker = cfg['stores'][account], root / poller.SIGN_IN_NAME
+    before = active_shops(root)
+    shops = [shop for shop in SHOPS if shop in (shops or before or SHOPS)]
+    keep = [shop for shop in before or [] if shop in shops] if keep is None else keep
+    if before is None:
+        set_shops(root, shops)
     if entry.get('ip') and bot.read_ip() != entry['ip']:
         say(f"This laptop does not have the IP {entry['ip']} of {account} now, so the shops were not opened.")
         return 6
@@ -273,14 +344,16 @@ def sign_in(root=ROOT, bot=None, say=print):
                           '--no-default-browser-check', *urls])
 
     marker.touch()
-    say(f'Chrome opens. Sign in to the {account} account in the Reverb tab and in the Etsy tab.')
+    pages = [SHOPS[shop][2] for shop in shops]
+    say(f"Chrome opens. Sign in to the {account} account in {' and in '.join(shops)}.")
     say('Signed in already? Then it closes by itself after a few seconds.')
-    say('No shop on one of them? Sign in to the other one, then close that Chrome window.')
-    open_chrome(*(shop[2] for shop in SHOPS.values()))
+    if len(shops) > 1:
+        say('Cannot sign in to one of them now? Sign in to the other one, then close that Chrome window.')
+    open_chrome(*pages)
     done, seen, lost, opened, closed = set(), {}, {}, False, 0
-    end = time.time() + SIGN_IN_MINUTES * 60
+    end = time.time() + minutes * 60
     try:
-        while time.time() < end and len(done) < len(SHOPS):
+        while time.time() < end and len(done) < len(shops):
             time.sleep(2)
             marker.touch()
             tabs = [tab for tab in bot.chrome_tabs(port) if tab.get('type') in (None, 'page')]
@@ -291,10 +364,10 @@ def sign_in(root=ROOT, bot=None, say=print):
                 if not opened and closed == 10:
                     say('Chrome does not answer. Close every other window of a listing bot\'s Chrome on this laptop.')
                 if not opened and closed in (25, 50, 75):
-                    open_chrome(*(shop[2] for shop in SHOPS.values()))
+                    open_chrome(*pages)
                 continue
             opened, closed = True, 0
-            for shop in SHOPS:
+            for shop in shops:
                 if shop in done:
                     continue
                 state = shop_state(tabs, shop)
@@ -309,14 +382,16 @@ def sign_in(root=ROOT, bot=None, say=print):
         bot.close_bot_chrome(port)      # asks it to close, so Chrome keeps the sign-ins
     finally:
         marker.unlink(missing_ok=True)
+    active = [shop for shop in SHOPS if shop in done or shop in keep]
+    set_shops(root, active or shops)    # signed in to none: the bot asks when a job needs the shop
     if done and Path(folder) == root / 'chrome' / account and Path(folder).is_dir():
-        (Path(folder) / SIGNED_IN_NAME).write_text(', '.join(sorted(done)), encoding='utf-8')
-    for shop in SHOPS:
+        (Path(folder) / SIGNED_IN_NAME).write_text(', '.join(active), encoding='utf-8')
+    for shop in shops:
         if shop not in done:
             say(f'  {shop}: NOT signed in.')
-    if len(done) < len(SHOPS):
-        say(f'If {account} has that shop, double-click "Listing bot sign in" on the desktop.')
-    return 0 if len(done) == len(SHOPS) else 3 if done else 4
+    if len(done) < len(shops):
+        say('The bot asks again when it starts. Or double-click "Listing bot sign in" on the desktop.')
+    return 0 if len(done) == len(shops) else 3 if done else 4
 
 
 def main(command):
@@ -325,7 +400,11 @@ def main(command):
     if command == 'hold':
         return hold()
     if command == 'sign-in':
-        return sign_in()
+        code = sign_in(shops=[shop for shop in SHOPS if shop in (os.environ.get('SPH_SHOPS') or '').split(',')])
+        (ROOT / 'data' / ASKED_NAME).write_text('setup', encoding='utf-8')
+        return code
+    if command == 'ask-missing':
+        return ask_missing(sys.argv[2] if len(sys.argv) > 2 else '')
     vpncmd = find_vpncmd()
     if command == 'connections':
         now = (read_stores(ROOT).get('stores') or {}).get(this_account(), {}).get('vpn')
@@ -333,6 +412,8 @@ def main(command):
                   for row in connections(vpncmd)]
     elif command == 'connect':
         result = connect(os.environ.get('SPH_VPN') or '', reverb_bot(), vpncmd, connections(vpncmd))
+    elif command == 'shops':
+        result = [{'name': shop, 'chosen': shop in (active_shops() or SHOPS)} for shop in SHOPS]
     elif command == 'profiles':
         result = profiles()
     elif command == 'save':

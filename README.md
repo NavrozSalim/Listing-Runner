@@ -9,21 +9,23 @@ One laptop for one account (AMH, WMS, ...), for its Reverb and its Etsy jobs. No
 1. In the app: Auto Bot, Laptops, **Download setup** next to the account. Double-click the file on that laptop.
    It installs Python, the libraries, Chrome (when missing), this runner and both listing bots in
    `%USERPROFILE%\SellerPilotListingBot`.
-2. Setup asks **which IP**: it lists the SoftEther connections of the laptop, connects the one you choose, shows the IP
+2. Setup asks **which marketplaces** you can sign in to now (Reverb, Etsy). The laptop takes no jobs of the one you leave
+   out. Each time you start the bot it asks if you want to sign in to that one; without an answer it starts after 30 seconds.
+3. Setup asks **which IP**: it lists the SoftEther connections of the laptop, connects the one you choose, shows the IP
    the laptop has then, and asks if it is right. "No VPN" uses the laptop's own internet.
-3. The bot works in its own Chrome, named "AMH listing bot". It opens empty the first time: sign in to both shops once.
+4. The bot works in its own Chrome, named "AMH listing bot". It opens empty the first time: you sign in once (step 5).
    Chrome does not let a program work in a profile of the normal Chrome (since version 136,
    https://developer.chrome.com/blog/remote-debugging-port). When an older listing bot is on the laptop, setup asks
    **which login profile**, because the profiles of that bot can be used with their sign-ins.
-4. Chrome opens with a Reverb and an Etsy tab. Signed in already: it closes by itself. If not, sign in to both once.
-5. The bot starts, and from then on it starts with Windows. Desktop icons: **Listing bot** and **Listing bot sign in**.
+5. Chrome opens the marketplaces you chose. Signed in already: it closes by itself. If not, sign in once.
+6. The bot starts, and from then on it starts with Windows. Desktop icons: **Listing bot** and **Listing bot sign in**.
 
 How it works:
 - The bot opens Chrome and the shop by itself. When a shop wants a sign-in or shows a check, it beeps, the Auto Bot page
   says "Needs you", and it goes on by itself after you finished it in that window. It never solves a captcha.
 - Before a job opens a shop, the bot connects the chosen SoftEther connection and checks the IP. On another IP the job
   stops and no shop is opened. The connection stays on after the job, and other SoftEther connections are turned off.
-- Another IP or profile later: double-click **Listing bot sign in**. It asks both again, not while a job runs.
+- Another marketplace, IP or profile later: double-click **Listing bot sign in**. It asks them again, not while a job runs.
 - One laptop runs one account; setup asks before it puts another account in its place. Do not run the old Listing Runner
   on the same laptop: two bots would change the IP under each other.
 - `laptop_update.py` gets the newest runner and bots from the app (their `main` on GitHub), only between two jobs.

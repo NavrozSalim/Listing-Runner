@@ -247,15 +247,20 @@ class Server:
 
     # -- endpoints --------------------------------------------------------------- #
 
-    def poll_next_job(self, vendor: str, stores: list[str] | None = None, version: str = '') -> dict[str, Any] | None:
+    def poll_next_job(
+        self, vendor: str, stores: list[str] | None = None, version: str = '', shops: str = '',
+    ) -> dict[str, Any] | None:
         """A job dict, or None. Never raises, so a server outage never stops the runner.
 
         ``stores`` are the stores this laptop can run; the server only hands out jobs for them.
+        ``shops`` are the marketplaces a one-click laptop is signed in to, for the page.
         """
         try:
             params = {'stores': ','.join(stores)} if stores is not None else {}
             if version:
                 params['version'] = version
+            if shops:
+                params['shops'] = shops
             resp = self._get(_endpoint(self.vendor_url(vendor), 'next-job/'), what=f'{vendor} poll', params=params or None)
         except ServerUnavailable as exc:
             self._outage(str(exc))
@@ -501,6 +506,24 @@ def _ip_options(bot_dir: Path, store: str) -> list[str]:
     if not entry.get('vpn'):
         return ['--no-vpn', '--skip-ip-check']
     return [] if entry.get('ip') else ['--skip-ip-check']
+
+
+def signed_in_vendors(vendors: list[str]) -> list[str]:
+    """One-click laptop: only the marketplaces a person signed in to here (listing_setup.py). Read before every poll,
+    so a new sign-in counts at once. All of them when that is not known."""
+    try:
+        shops = json.loads(_stores_file(HERE).read_text(encoding='utf-8')).get('shops') or []
+    except Exception:
+        shops = []
+    return [vendor for vendor in vendors if vendor in [str(shop).lower() for shop in shops]] or vendors
+
+
+def ask_for_missing_shop() -> None:
+    """A question in its own program, before the first job: sign in to the marketplace that is not signed in yet?"""
+    try:
+        subprocess.run([sys.executable, '-u', str(HERE / 'listing_setup.py'), 'ask-missing', str(os.getppid())], cwd=str(HERE))
+    except OSError as exc:
+        log(f'Could not ask for the sign-in: {exc}')
 
 
 def runnable_stores(bot_dir: Path) -> list[str] | None:
@@ -809,6 +832,8 @@ def main() -> int:
     log(f'Listing Runner started. Polling {", ".join(vendors)} every {interval}s at {server.base}'
         + (f'. Bot version {version}' if version else ''))
     recover(server, bot_dirs)
+    if one_click:
+        ask_for_missing_shop()
     next_update = time.time() + UPDATE_CHECK_SECONDS
 
     while True:
@@ -825,8 +850,9 @@ def main() -> int:
             continue
         # One job at a time: both bots share Chrome debug port and profiles.
         job = None
-        for vendor in vendors:
-            job = server.poll_next_job(vendor, runnable_stores(bot_dirs[vendor]), version)
+        active = signed_in_vendors(vendors) if one_click else vendors
+        for vendor in active:
+            job = server.poll_next_job(vendor, runnable_stores(bot_dirs[vendor]), version, ','.join(active) if one_click else '')
             if job:
                 job.setdefault('vendor', vendor)
                 break

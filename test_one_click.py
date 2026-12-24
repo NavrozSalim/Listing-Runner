@@ -180,11 +180,12 @@ class ProfileTests(unittest.TestCase):
 
 
 class SignInTests(unittest.TestCase):
-    def sign_in(self, looks, entry=None, ip=''):
+    def sign_in(self, looks, entry=None, ip='', before=None, **options):
         """looks: the open tabs at each look (addresses); the last one stays."""
         root, says, opened = folder(self), [], []
         own = root / 'chrome' / 'AMH'
         own.mkdir(parents=True)
+        listing_setup.write_stores(root, {'stores': {'AMH': {}}, **({'shops': before} if before else {})})
         steps = iter(looks)
         state = {'tabs': []}
 
@@ -200,7 +201,8 @@ class SignInTests(unittest.TestCase):
                 mock.patch.object(poller, 'JOBS_DIR', root / 'jobs'), \
                 mock.patch.object(listing_setup.time, 'time', lambda: clock[0]), \
                 mock.patch.object(listing_setup.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
-            code = listing_setup.sign_in(root, bot, says.append)
+            code = listing_setup.sign_in(root, bot, says.append, **options)
+        self.shops = listing_setup.read_stores(root)['shops']
         self.assertFalse((root / poller.SIGN_IN_NAME).exists())
         self.assertEqual(bot.close_bot_chrome.called, code != 6)
         self.assertEqual((own / listing_setup.SIGNED_IN_NAME).exists(), code in (0, 3))
@@ -229,8 +231,25 @@ class SignInTests(unittest.TestCase):
 
     def test_only_one_shop_then_chrome_is_closed(self):
         code, says, _ = self.sign_in([[REVERB, 'https://www.etsy.com/signin']] * 4 + [[]])
-        self.assertEqual(code, 3)
+        self.assertEqual((code, self.shops), (3, ['Reverb']))       # no Etsy jobs until somebody signs in there
         self.assertIn('Etsy: NOT signed in', says)
+
+    def test_only_the_chosen_shop_is_opened(self):
+        code, says, opened = self.sign_in([['https://reverb.com/signin'], [REVERB]], shops=['Reverb'])
+        self.assertEqual((code, opened[0][-1], ETSY in opened[0], self.shops), (0, REVERB, False, ['Reverb']))
+        self.assertNotIn('Etsy', says)
+
+    def test_the_other_shop_later(self):
+        code, _, opened = self.sign_in([[ETSY]], before=['Reverb'], shops=['Etsy'], keep=['Reverb'])
+        self.assertEqual((code, opened[0][-1], self.shops), (0, ETSY, ['Reverb', 'Etsy']))
+        code, _, _ = self.sign_in([['https://www.etsy.com/signin'], []], before=['Reverb'], shops=['Etsy'], keep=['Reverb'])
+        self.assertEqual((code, self.shops), (4, ['Reverb']))
+        self.sign_in([[ETSY], []], before=['Reverb', 'Etsy'], shops=['Etsy'])       # Reverb was unticked
+        self.assertEqual(self.shops, ['Etsy'])
+
+    def test_signed_in_to_none_keeps_the_choice(self):
+        self.assertEqual(self.sign_in([['https://reverb.com/signin'], []])[0], 4)
+        self.assertEqual(self.shops, ['Reverb', 'Etsy'])
 
     def test_passing_by_or_a_captcha_is_not_signed_in(self):
         captcha = {'type': 'page', 'url': REVERB, 'title': 'Just a moment...'}
@@ -264,6 +283,86 @@ class SignInTests(unittest.TestCase):
             with mock.patch.object(listing_setup, 'bot_is_working', return_value=True):
                 self.assertEqual(listing_setup.hold(root), 5)
         self.assertFalse(poller.signing_in(root))
+
+
+class AskMissingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = folder(self)
+        self.write(shops=['Reverb'])
+        self.asked, self.opened, self.says = [], [], []
+
+    def write(self, entry=None, **more):
+        listing_setup.write_stores(self.root, {'chrome_user_data_dir': str(self.root / 'chrome'), 'stores': {'AMH': entry or {}}, **more})
+
+    def start(self, window='1', answer=True, connected=None):
+        def ask(text, _title):
+            self.asked.append(text)
+            return answer
+
+        def sign_in(_root, _bot, _say, shops, keep, minutes):
+            self.opened.append((shops, keep))
+            return 0
+
+        with mock.patch.object(listing_setup, 'sign_in', sign_in), mock.patch.object(listing_setup, 'connections', return_value=[]), \
+                mock.patch.object(listing_setup, 'connect', return_value=connected):
+            listing_setup.ask_missing(window, self.root, ask, mock.Mock(), self.says.append)
+
+    def test_yes_opens_only_the_missing_shop(self):
+        self.start()
+        self.assertIn('Do you want to sign in to Etsy now?', self.asked[0])
+        self.assertEqual(self.opened, [(['Etsy'], ['Reverb'])])
+
+    def test_no_starts_the_bot_and_asks_at_the_next_start_only(self):
+        self.start(answer=False)
+        self.start(answer=False)            # the same window, after an update
+        self.assertEqual((len(self.asked), self.opened), (1, []))
+        self.assertIn('Reverb jobs only', self.says[-1])
+        self.start(window='2', answer=False)
+        self.assertEqual(len(self.asked), 2)
+
+    def test_nothing_to_ask(self):
+        self.write(shops=['Reverb', 'Etsy'])
+        self.start()
+        self.write()                        # set up before this question existed, and not known
+        self.start(window='2')
+        self.assertEqual(self.asked, [])
+
+    def test_not_right_after_setup(self):
+        (self.root / 'data').mkdir()
+        (self.root / 'data' / listing_setup.ASKED_NAME).write_text('setup')
+        self.start()
+        self.start()
+        self.assertEqual(self.asked, [])
+        self.start(window='2')
+        self.assertEqual(len(self.asked), 1)
+
+    def test_the_shop_is_never_opened_without_its_ip(self):
+        self.write({'vpn': 'AMH', 'ip': '9.9.9.9'}, shops=['Reverb'])
+        self.start(connected={'ok': False, 'ip': '', 'why': 'AMH does not connect.'})
+        self.assertEqual(self.opened, [])
+        self.assertIn('Etsy was not opened', self.says[-1])
+        self.start(window='2', connected={'ok': True, 'ip': '9.9.9.9', 'why': ''})
+        self.assertEqual(len(self.opened), 1)
+
+    def test_a_laptop_set_up_before_knows_its_sign_ins(self):
+        self.write()
+        (self.root / 'chrome').mkdir()
+        (self.root / 'chrome' / listing_setup.SIGNED_IN_NAME).write_text('Reverb')
+        self.assertEqual(listing_setup.active_shops(self.root), ['Reverb'])
+
+    def test_another_profile_forgets_the_sign_ins(self):
+        listing_setup.save({'SPH_CHROME': str(self.root / 'chrome')}, self.root)
+        self.assertIsNone(listing_setup.active_shops(self.root))
+        self.write({'chrome_profile': 'Default'}, shops=['Reverb'])
+        listing_setup.save({'SPH_CHROME': str(self.root / 'chrome')}, self.root)
+        self.assertEqual(listing_setup.active_shops(self.root), ['Reverb'])
+
+    def test_only_yes_is_yes(self):
+        for out, yes in (('6\n', True), ('7\n', False), ('-1\n', False), ('', False)):
+            run = mock.Mock(return_value=SimpleNamespace(stdout=out))
+            self.assertEqual(listing_setup.popup('text', 'title', 30, run), yes)
+        self.assertEqual(run.call_args.kwargs['env']['SPH_ASK'], 'text')
+        self.assertFalse(listing_setup.popup('t', 't', 30, mock.Mock(side_effect=subprocess.TimeoutExpired('x', 1))))
 
 
 class UpdateTests(unittest.TestCase):
@@ -385,6 +484,23 @@ class RunnerTests(unittest.TestCase):
         poller.recover(self.server, {'reverb': self.bot})
         self.assertFalse(path.exists())
 
+    def test_jobs_of_signed_in_marketplaces_only(self):
+        """The whole start of the runner, with a pretend server: Etsy is not asked for before somebody signed in there."""
+        stores, env = self.root / 'stores.json', self.root / 'ingest.env'
+        cfg = json.loads(stores.read_text())
+        env.write_text(f'INGEST_BASE_URL=https://a.test/\nINGEST_TOKEN=t\nONE_CLICK=1\nROOT={self.root}\nSTORES_FILE={stores}\n'
+                       f'REVERB_BOT_DIR={self.bot}\nETSY_BOT_DIR={self.bot}\n')
+        for shops, polled in ((['Reverb'], ['reverb']), (['Etsy'], ['etsy']), (['Reverb', 'Etsy'], ['reverb', 'etsy']), (None, ['reverb', 'etsy'])):
+            stores.write_text(json.dumps({**cfg, **({'shops': shops} if shops else {})}))
+            with mock.patch.object(poller, 'ENV_FILE', env), mock.patch.object(sys, 'argv', ['poller.py', '--once']), \
+                    mock.patch.object(poller.subprocess, 'run') as run, \
+                    mock.patch.object(poller.requests, 'request', return_value=FakeResponse(200, {'job_id': None})) as req:
+                self.assertEqual(poller.main(), 0)
+            poller._lock.close()
+            self.assertEqual([call.args[1].split('/')[-3] for call in req.call_args_list], polled)
+            self.assertEqual(req.call_args.kwargs['params']['shops'], ','.join(polled))
+            self.assertEqual(run.call_args.args[0][-2:], ['ask-missing', str(os.getppid())])
+
     def test_only_one_runner_and_no_job_while_signing_in(self):
         self.assertFalse(poller.signing_in(self.root))
         (self.root / poller.SIGN_IN_NAME).touch()
@@ -480,6 +596,25 @@ class SetupScriptTests(unittest.TestCase):
             Write-Host "other=$(Test-OtherAccount)" """)
         self.assertEqual(lines, ['chosen=1', 'AMH (normal)', 'new=True C:/c Default', 'only one', 'new=True C:/e', 'first=True', 'same=True',
                                  'This laptop runs the listing jobs of IQ', 'other=False'])
+
+    def test_the_marketplaces_are_asked(self):
+        lines = self.powershell("""
+            function Invoke-Setup($command) { return @([pscustomobject]@{name='Reverb';chosen=$true}, [pscustomobject]@{name='Etsy';chosen=$false}) }
+            function Select-Shops($shops) { Write-Host "$($shops.Count) $($shops[0].name)"; return $script:answer }
+            $script:answer = @('Reverb'); Set-Shops; Write-Host "[$env:SPH_SHOPS]"
+            $script:answer = @('Reverb', 'Etsy'); Set-Shops; Write-Host "[$env:SPH_SHOPS]"
+            $script:answer = @(); try { Set-Shops } catch { Write-Host $_.Exception.Message }
+            function Show-Message($text) { Write-Host ($text -replace '\\s+', ' ') }
+            $python = 'cmd.exe'
+            function cmd.exe { $global:LASTEXITCODE = 0 }
+            $env:SPH_SHOPS = 'Reverb'; [void](Start-SignIn $true)
+            $env:SPH_SHOPS = 'Reverb,Etsy'; [void](Start-SignIn $false) """)
+        self.assertEqual(lines[:7], ['2 Reverb', 'Reverb', '[Reverb]', '2 Reverb', 'Reverb and Etsy', '[Reverb,Etsy]', '2 Reverb'])
+        said = ' '.join(lines[7:])
+        self.assertIn('Stopped: no marketplace was chosen.', said)
+        self.assertIn('new and empty, with Reverb. Sign in to the AMH account there.', said)
+        self.assertIn('Chrome now opens Reverb and Etsy.', said)
+        self.assertEqual(said.count('Cannot sign in to one of them now?'), 1)
 
     def test_answers_of_python_are_read(self):
         root = folder(self)

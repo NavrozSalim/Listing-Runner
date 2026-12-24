@@ -5,7 +5,7 @@
 param([switch]$SignInOnly)
 $account = $env:SPH_ACCOUNT
 $title = "$account listing laptop setup"
-$steps = 8
+$steps = 9
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 function Invoke-Setup($command) {
@@ -38,6 +38,41 @@ function Select-One($text, $names, $chosen, $button) {
         if ($form.ShowDialog() -ne 'OK') { return -1 }
         return $list.SelectedIndex
     } finally { $form.Dispose() }
+}
+
+function Select-Shops($shops) {
+    # The marketplaces that are ticked. Nothing when the window was closed.
+    $form = New-Object System.Windows.Forms.Form -Property @{
+        Text = $title; ClientSize = '520,210'; StartPosition = 'CenterScreen'; TopMost = $true
+        FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false
+        Font = (New-Object System.Drawing.Font 'Segoe UI', 10)
+    }
+    $label = New-Object System.Windows.Forms.Label -Property @{ Location = '16,12'; Size = '488,64'; Text =
+        "Which marketplaces can you sign in to for $account now?`nLeave out the one you have no login for yet. The bot asks for it again when it starts." }
+    $form.Controls.Add($label)
+    $ok = New-Object System.Windows.Forms.Button -Property @{ Text = 'Continue'; Location = '364,162'; Size = '140,32'; DialogResult = 'OK' }
+    $boxes = @()
+    foreach ($shop in $shops) {
+        $box = New-Object System.Windows.Forms.CheckBox -Property @{
+            Text = $shop.name; Checked = [bool]$shop.chosen; Location = "20,$(84 + 32 * $boxes.Count)"; Size = '300,28' }
+        $boxes += $box
+        $form.Controls.Add($box)
+    }
+    foreach ($box in $boxes) { $box.Add_CheckedChanged({ $ok.Enabled = @($boxes | Where-Object { $_.Checked }).Count -gt 0 }) }
+    $form.Controls.Add($ok)
+    $form.AcceptButton = $ok
+    try {
+        if ($form.ShowDialog() -ne 'OK') { return }
+        return @($boxes | Where-Object { $_.Checked } | ForEach-Object { $_.Text })
+    } finally { $form.Dispose() }
+}
+
+function Set-Shops {
+    # Which marketplaces this laptop works for. The runner takes no jobs of the other one until a person signed in there.
+    $picked = @(Select-Shops @(Invoke-Setup 'shops'))
+    if ($picked.Count -eq 0) { throw 'Stopped: no marketplace was chosen.' }
+    $env:SPH_SHOPS = $picked -join ','
+    Write-Host "  $($picked -join ' and ')"
 }
 
 function Get-ChosenIndex($rows) {
@@ -100,16 +135,19 @@ function Set-Profile {
 
 function Start-SignIn($new) {
     # The shops in the chosen profile, on the chosen IP. The code of listing_setup.py sign-in.
+    $shops = @("$env:SPH_SHOPS" -split ',')
+    $names = $shops -join ' and '
     if ($new) {
         $text = "Chrome does not let a bot work in your normal Chrome profiles. So the bot has its own Chrome for $account. " +
             "Its name is '$account listing bot'.`n`n" +
-            "It opens now, new and empty, with two tabs: Reverb and Etsy. Sign in to the $account account in both tabs.`n`n" +
-            "You do this only once: the bot keeps these sign-ins. Chrome closes by itself when both are signed in.`n`n"
+            "It opens now, new and empty, with $names. Sign in to the $account account there.`n`n" +
+            "You do this only once: the bot keeps the sign-in. Chrome closes by itself after that."
     } else {
-        $text = "Chrome now opens with two tabs: Reverb and Etsy.`n`n" +
-            "Signed in to $account in both? Then you do nothing, and Chrome closes by itself. If not, sign in there.`n`n"
+        $text = "Chrome now opens $names.`n`n" +
+            "Signed in to $account already? Then you do nothing, and Chrome closes by itself. If not, sign in there."
     }
-    [void](Show-Message ($text + "$account has only one of the two shops? Sign in to that one, then close this Chrome."))
+    if ($shops.Count -gt 1) { $text += "`n`nCannot sign in to one of them now? Sign in to the other one, then close this Chrome." }
+    [void](Show-Message $text)
     # -u: its messages show at once. Python keeps them until the end when they go through a pipe.
     & $python -u listing_setup.py sign-in | Out-Host
     return $LASTEXITCODE
@@ -191,6 +229,7 @@ try {
             throw ('The bot is working on a job, so its IP and profile stay as they are. Does it ask you to sign in? Do ' +
                    "that in the bot's Chrome window. If not, start this again when the job is done.")
         }
+        Set-Shops
         Set-Connection
         $new = Set-Profile
         Invoke-Setup 'save'
@@ -209,23 +248,25 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The settings could not be saved.' }
     $start = Add-Shortcuts
     Stop-OldRunner
-    Write-Step 5 "IP for $account (SoftEther)"
+    Write-Step 5 "Marketplaces of $account"
+    Set-Shops
+    Write-Step 6 "IP for $account (SoftEther)"
     Set-Connection
-    Write-Step 6 "Login profile for $account"
+    Write-Step 7 "Login profile for $account"
     $new = Set-Profile
     Invoke-Setup 'save'
-    Write-Step 7 "Reverb and Etsy ($account)"
+    Write-Step 8 "Sign in to $($env:SPH_SHOPS -replace ',', ' and ') ($account)"
     $result = Start-SignIn $new
-    Write-Step 8 'Start the bot'
+    Write-Step 9 'Start the bot'
     Start-Process -FilePath $start -WorkingDirectory $root
     if ($result -eq 0) {
-        [void](Show-Message ("The $account laptop is ready.`n`n" +
+        $only = if ($env:SPH_SHOPS -notmatch ',') { "It runs $($env:SPH_SHOPS) jobs only. When you start the bot, it asks if you want to sign in to the other marketplace.`n`n" }
+        [void](Show-Message ("The $account laptop is ready.`n`n$only" +
             "The bot starts by itself with Windows. Keep its window open, and do not let the laptop sleep.`n`n" +
             "Send a small file of 2 or 3 products first and look at them in the shop."))
     } else {
-        [void](Show-Message ("The bot is installed and running, but it is not signed in to both shops.`n`n" +
-            "The black window says which one is missing. If $account has that shop, double-click " +
-            "'Listing bot sign in' on the desktop.") 'OK' 'Warning')
+        [void](Show-Message ("The bot is installed and running, but a sign-in is missing. The black window says which one.`n`n" +
+            "The bot asks for it again when it starts. Or double-click 'Listing bot sign in' on the desktop.") 'OK' 'Warning')
     }
     exit 0
 } catch {
